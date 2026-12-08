@@ -4,27 +4,39 @@ Guidance for anyone, human or AI agent, writing code in this repo. Read it befor
 
 ## What this is
 
-**Hiumathy** is the Discord bot for UTA SASE (~1,200 members). It is one bot with one module (cog) per feature: AI replies, member registry, points, announcements, meetings. The plan lives in GitHub issues: start at the roadmap (#41) and the glossary (#42).
+**Hiumathy** is the Discord bot for UTA SASE (~1,200 members). It is one bot with one module per feature: AI replies, member registry, points, announcements, meetings. The plan lives in GitHub issues: start at the roadmap (#41) and the glossary (#42).
 
 ## Stack
 
-- Python 3.13, discord.py 2.x (async), SQLAlchemy 2 (async) + Alembic, httpx, pytest
+- TypeScript on Bun, discord.js 14, PostgreSQL (Drizzle ORM + migrations in #15), built-in `fetch`, `bun:test`
 - PostgreSQL everywhere: on the server, locally (`docker compose`) and in CI
 - Docker on one DigitalOcean server; auto-deploy from `main` (#16)
-- Lint and format: ruff
+- Lint and format: Biome (`bun run lint`, `bun run format`) and `tsc --noEmit` (`bun run typecheck`)
+
+## Commands
+
+```bash
+bun install            # install dependencies
+bun start              # run the bot (bun run src/index.ts)
+bun test               # run tests
+bun run typecheck      # type-check with tsc --noEmit
+bun run lint           # check lint and formatting with Biome
+bun run format         # format files with Biome
+```
 
 ## Layout
 
 ```
-hiumathy/
-  core/            # shared: config, db, permissions, scheduler, logging
+src/
+  index.ts         # entrypoint wiring core and enabled feature modules
+  core/            # shared: config, client, bot lifecycle, module contract, logger (db #15, permissions #17, scheduler #43)
   ai/              # @Hiumathy replies (#13)
   registry/        # /register, houses, rosters (#37)
   points/          # ledger, quotas, leaderboard, attendance (#38)
   announcements/   # approve & post, scheduled posts, bulletin (#39)
   meetings/        # groups, polls (#40)
-migrations/        # Alembic
-tests/
+migrations/        # SQL migrations (#15)
+tests/             # bun:test suites
 ```
 
 Features never import from each other. Anything two features need goes in `core/`.
@@ -34,7 +46,7 @@ Features never import from each other. Anything two features need goes in `core/
 These come from the design review. Each one prevents a real bug or leak.
 
 **Safety**
-- The client is created with `allowed_mentions=AllowedMentions.none()`. A message that must ping (announcements, reminders) allows only the specific roles or users it needs on that message. Never ping `@everyone` from AI output.
+- The client is created with `allowedMentions: { parse: [], repliedUser: false }`. A message that must ping (announcements, reminders) allows only the specific roles or users it needs on that message. Never ping `@everyone` from AI output.
 - The AI answers only in channels `@everyone` can view, checked from Discord permissions at runtime. A thread counts as its parent channel. Never maintain a list of channels to block.
 - Never send private-channel or staff-channel messages to an AI provider. When testing with real data, use made-up or public-channel conversations.
 
@@ -44,15 +56,15 @@ These come from the design review. Each one prevents a real bug or leak.
 - Data is deleted on the schedule in #45. New tables that hold personal data must be added to that cleanup.
 
 **Permissions and approvals**
-- Every button, menu and officer command checks permissions server-side through `core/permissions.py`, using role IDs from config, never role names. Discord shows buttons to everyone in the channel.
+- Every button, menu and officer command checks permissions server-side through `src/core/permissions.ts`, using role IDs from config, never role names. Discord shows buttons to everyone in the channel.
 - Nobody credited by an item (the submitter or anyone tagged) can approve it.
 - An approval happens once, even if two officers click at the same time: change the status in one statement (`UPDATE ... WHERE id = ? AND status = 'pending'`) and act only if exactly one row changed. Back it with a unique constraint.
 - Every officer action is written to the action log (#17).
 
 **Restarts**
 - The bot restarts on every deploy. Nothing that must survive a restart lives in memory.
-- Buttons and menus are persistent views: `custom_id` carries the database row ID, handlers re-read state from the database (#44).
-- Anything that runs at a set time is a job on the shared scheduler (#43). Never write your own timer loop or `asyncio.sleep` schedule.
+- Buttons and menus are persistent interactions: `customId` carries the database row ID, handlers re-read state from the database (#44).
+- Anything that runs at a set time is a job on the shared scheduler (#43). Never write your own timer loop or `setInterval`/`setTimeout` schedule.
 - All times are America/Chicago, handled in the scheduler, never per feature.
 
 **Secrets**
@@ -63,10 +75,10 @@ These come from the design review. Each one prevents a real bug or leak.
 
 - Do the smallest change that fully solves the issue. No speculative options, wrappers or "for later" code.
 - Validate input once, where it enters (slash command, modal, sheet sync, AI response), then trust it inside.
-- Keep Discord out of business logic: put decisions in plain functions that take plain values, and call them from thin cog handlers. That keeps tests free of a Discord connection.
-- Type hints on all function signatures. Use clear names over comments; comment only the *why*.
-- Prefer the standard library and existing dependencies. Adding a dependency needs a reason in the PR.
-- Every schema change is an Alembic migration. Never edit a merged migration. CI fails on more than one Alembic head.
+- Keep Discord out of business logic: put decisions in plain functions that take plain values, and call them from thin module handlers. That keeps tests free of a Discord connection.
+- Use strict TypeScript with explicit types on exported function signatures. Use clear names over comments; comment only the *why*.
+- Prefer the standard library, Bun built-ins, and existing dependencies. Adding a dependency needs a reason in the PR.
+- Every schema change is a SQL migration (#15). Never edit a merged migration. CI fails on conflicting migration heads.
 
 ## Tests
 
@@ -118,7 +130,7 @@ Add the following block at the bottom of PR descriptions:
 - One issue per PR. Branch from `main`, name it `<issue-number>-<short-name>` (e.g. `19-register`).
 - Check the issue's "Depends on" line first. Don't build on work that doesn't exist yet.
 - PR description: what changed, how it was tested, and `Closes #<n>`.
-- CI (tests + ruff) must pass before merging. Merging to `main` deploys to the live server.
+- CI (`bun test`, `bun run typecheck`, `bun run lint`) must pass before merging. Merging to `main` deploys to the live server.
 - If you find a gap or contradiction in an issue, comment on the issue instead of guessing.
 
 ## Never commit
