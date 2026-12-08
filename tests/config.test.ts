@@ -1,0 +1,132 @@
+import { describe, expect, test } from "bun:test";
+import { ALL_MODULES, ConfigError, loadConfig } from "../src/core/config.ts";
+
+function makeValidEnv(
+  overrides: Record<string, string | undefined> = {},
+): Record<string, string | undefined> {
+  return {
+    HIUMATHY_TOKEN: "test-bot-token-value",
+    DATABASE_URL: "postgres://postgres:secret-pass@localhost:5432/hiumathy",
+    LLM_BASE_URL: "https://api.example.com/v1",
+    LLM_MODEL: "test-model",
+    OFFICERS_ROLE_ID: "100000000000000001",
+    MEMBERS_ROLE_ID: "100000000000000002",
+    ACTION_LOG_CHANNEL_ID: "100000000000000003",
+    HOUSE_ROLE_IDS: "pokemon:100000000000000010, kirby:100000000000000011",
+    ...overrides,
+  };
+}
+
+describe("loadConfig", () => {
+  test("loads all required values and enables all modules by default", () => {
+    const config = loadConfig(makeValidEnv());
+
+    expect(config).toEqual({
+      token: "test-bot-token-value",
+      databaseUrl: "postgres://postgres:secret-pass@localhost:5432/hiumathy",
+      llm: {
+        baseUrl: "https://api.example.com/v1",
+        model: "test-model",
+      },
+      roles: {
+        officers: "100000000000000001",
+        members: "100000000000000002",
+        houses: {
+          pokemon: "100000000000000010",
+          kirby: "100000000000000011",
+        },
+      },
+      channels: {
+        actionLog: "100000000000000003",
+      },
+      enabledModules: [...ALL_MODULES],
+    });
+  });
+
+  test("includes optional LLM_API_KEY when set and omits it when blank", () => {
+    const withKey = loadConfig(makeValidEnv({ LLM_API_KEY: "sk-test-123" }));
+    expect(withKey.llm.apiKey).toBe("sk-test-123");
+
+    const blankKey = loadConfig(makeValidEnv({ LLM_API_KEY: "   " }));
+    expect(blankKey.llm.apiKey).toBeUndefined();
+  });
+
+  test("fails fast with a clear message listing all missing required variables", () => {
+    let thrown: unknown;
+    try {
+      loadConfig({});
+    } catch (err) {
+      thrown = err;
+    }
+
+    expect(thrown).toBeInstanceOf(ConfigError);
+    const error = thrown as ConfigError;
+    expect(error.issues).toEqual([
+      "HIUMATHY_TOKEN is required",
+      "DATABASE_URL is required",
+      "LLM_BASE_URL is required",
+      "LLM_MODEL is required",
+      "OFFICERS_ROLE_ID is required",
+      "MEMBERS_ROLE_ID is required",
+      "ACTION_LOG_CHANNEL_ID is required",
+      "HOUSE_ROLE_IDS is required",
+    ]);
+  });
+
+  test("rejects non-postgres DATABASE_URL without leaking its value", () => {
+    const badDbUrl = "sqlite:///super-secret-password.db";
+    let thrown: unknown;
+    try {
+      loadConfig(makeValidEnv({ DATABASE_URL: badDbUrl }));
+    } catch (err) {
+      thrown = err;
+    }
+
+    expect(thrown).toBeInstanceOf(ConfigError);
+    const error = thrown as ConfigError;
+    expect(error.issues).toEqual(["DATABASE_URL must use one of: postgres:, postgresql:"]);
+    expect(error.message).not.toContain("super-secret-password");
+  });
+
+  test("rejects malformed Discord snowflake IDs and house role mappings", () => {
+    let thrown: unknown;
+    try {
+      loadConfig(
+        makeValidEnv({
+          OFFICERS_ROLE_ID: "not-a-snowflake",
+          HOUSE_ROLE_IDS: "pokemon:bad-id,broken-entry",
+        }),
+      );
+    } catch (err) {
+      thrown = err;
+    }
+
+    expect(thrown).toBeInstanceOf(ConfigError);
+    const error = thrown as ConfigError;
+    expect(error.issues).toEqual([
+      "OFFICERS_ROLE_ID must be a numeric Discord ID (17-20 digits)",
+      'HOUSE_ROLE_IDS role ID for "pokemon" must be a numeric Discord ID (17-20 digits)',
+      'HOUSE_ROLE_IDS entry "broken-entry" must follow the format name:roleId',
+    ]);
+  });
+
+  test("supports enabling a subset or zero feature modules and rejects unknown module names", () => {
+    const subset = loadConfig(makeValidEnv({ ENABLED_MODULES: "ai, points, ai" }));
+    expect(subset.enabledModules).toEqual(["ai", "points"]);
+
+    const none = loadConfig(makeValidEnv({ ENABLED_MODULES: "" }));
+    expect(none.enabledModules).toEqual([]);
+
+    let thrown: unknown;
+    try {
+      loadConfig(makeValidEnv({ ENABLED_MODULES: "ai,unknown_feature" }));
+    } catch (err) {
+      thrown = err;
+    }
+
+    expect(thrown).toBeInstanceOf(ConfigError);
+    expect((thrown as ConfigError).issues).toEqual([
+      'ENABLED_MODULES contains unknown module "unknown_feature" (valid: ai, registry, points, announcements, meetings)',
+    ]);
+  });
+});
