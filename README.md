@@ -25,3 +25,10 @@ bun test
 bun run typecheck
 bun run lint
 ```
+
+## Layout
+
+- `src/index.ts`: entrypoint wiring `src/core` and enabled feature modules
+- `src/core/`: shared config, Discord client factory, bot lifecycle, module contract, and logger
+- `src/ai/`, `src/registry/`, `src/points/`, `src/announcements/`, `src/meetings/`: independent feature modules (features never import from each other)
+- `tests/`: automated tests (`bun:test`, no Discord or network access required)
