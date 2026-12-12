@@ -25,3 +25,10 @@ bun test
 bun run typecheck
 bun run lint
 ```
+
+## Layout
+
+- `src/index.ts`: Entrypoint that loads config, creates the Discord client, and starts enabled modules.
+- `src/core/`: Shared config, Discord client factory, bot lifecycle, module contract, and logger.
+- `src/ai/`, `src/registry/`, `src/points/`, `src/announcements/`, `src/meetings/`: Independent feature modules that never import from each other.
+- `tests/`: Automated `bun:test` suites that run without Discord or network access.
