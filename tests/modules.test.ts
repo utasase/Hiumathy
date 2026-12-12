@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { aiModule } from "../src/ai/index.ts";
-import { announcementsModule } from "../src/announcements/index.ts";
+
 import { createDiscordClient } from "../src/core/client.ts";
 import { ALL_MODULES, loadConfig } from "../src/core/config.ts";
 import { createLogger } from "../src/core/logger.ts";
+
+import { aiModule } from "../src/ai/index.ts";
+import { announcementsModule } from "../src/announcements/index.ts";
 import { meetingsModule } from "../src/meetings/index.ts";
 import { pointsModule } from "../src/points/index.ts";
 import { registryModule } from "../src/registry/index.ts";

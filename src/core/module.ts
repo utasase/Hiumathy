@@ -1,4 +1,5 @@
 import type { Client } from "discord.js";
+
 import type { BotConfig, ModuleName } from "./config.ts";
 import type { Logger } from "./logger.ts";
 

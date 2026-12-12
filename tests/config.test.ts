@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+
 import { ALL_MODULES, ConfigError, loadConfig } from "../src/core/config.ts";
 
 function makeValidEnv(

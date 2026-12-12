@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+
 import { createLogger, type LogLevel } from "../src/core/logger.ts";
 
 describe("createLogger", () => {

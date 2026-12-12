@@ -1,4 +1,5 @@
 import { Events } from "discord.js";
+
 import type { BotConfig, ModuleName } from "./config.ts";
 import { createLogger, type LogWriter } from "./logger.ts";
 import type { BotModule } from "./module.ts";

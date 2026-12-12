@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { GatewayIntentBits } from "discord.js";
+
 import { createDiscordClient } from "../src/core/client.ts";
 
 describe("createDiscordClient", () => {

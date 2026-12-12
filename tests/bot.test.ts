@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { Events } from "discord.js";
+
 import { type DiscordClientLike, registerEnabledModules, startBot } from "../src/core/bot.ts";
 import { loadConfig } from "../src/core/config.ts";
 import type { BotModule } from "../src/core/module.ts";
