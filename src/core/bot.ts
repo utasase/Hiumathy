@@ -1,3 +1,4 @@
+import { Events } from "discord.js";
 import type { BotConfig, ModuleName } from "./config.ts";
 import { createLogger, type LogWriter } from "./logger.ts";
 import type { BotModule } from "./module.ts";
@@ -9,12 +10,21 @@ export interface DiscordClientLike {
   destroy(): Promise<void> | void;
 }
 
-export async function registerEnabledModules<TClient extends DiscordClientLike>(options: {
+export interface StartBotOptions<TClient extends DiscordClientLike> {
   readonly config: BotConfig;
   readonly modules: readonly BotModule<TClient>[];
   readonly client: TClient;
   readonly logWriter?: LogWriter;
-}): Promise<ModuleName[]> {
+}
+
+export interface BotHandle {
+  readonly loadedModules: readonly ModuleName[];
+  stop(): Promise<void>;
+}
+
+export async function registerEnabledModules<TClient extends DiscordClientLike>(
+  options: StartBotOptions<TClient>,
+): Promise<ModuleName[]> {
   const { config, modules, client, logWriter } = options;
   const logger = createLogger("bot", logWriter);
 
@@ -42,4 +52,39 @@ export async function registerEnabledModules<TClient extends DiscordClientLike>(
   }
 
   return loadedModules;
+}
+
+export async function startBot<TClient extends DiscordClientLike>(
+  options: StartBotOptions<TClient>,
+): Promise<BotHandle> {
+  const { config, client, logWriter } = options;
+  const logger = createLogger("bot", logWriter);
+  const loadedModules = await registerEnabledModules(options);
+
+  client.once(Events.ClientReady, () => {
+    logger.info("Bot is online", {
+      user: client.user?.tag ?? "unknown",
+      modules: loadedModules,
+    });
+  });
+
+  await client.login(config.token);
+
+  let stopPromise: Promise<void> | undefined;
+  const stop = (): Promise<void> => {
+    if (stopPromise) {
+      return stopPromise;
+    }
+    stopPromise = (async () => {
+      logger.info("Shutting down bot");
+      await client.destroy();
+      logger.info("Bot shut down cleanly");
+    })();
+    return stopPromise;
+  };
+
+  return {
+    loadedModules,
+    stop,
+  };
 }

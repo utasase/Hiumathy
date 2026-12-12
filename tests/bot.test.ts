@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { Events } from "discord.js";
-import { type DiscordClientLike, registerEnabledModules } from "../src/core/bot.ts";
+import { type DiscordClientLike, registerEnabledModules, startBot } from "../src/core/bot.ts";
 import { loadConfig } from "../src/core/config.ts";
 import type { BotModule } from "../src/core/module.ts";
 
@@ -93,5 +93,30 @@ describe("registerEnabledModules", () => {
         logWriter: () => {},
       }),
     ).rejects.toThrow('Enabled module "points" is not provided');
+  });
+});
+
+describe("startBot", () => {
+  test("logs in, reports online, and destroys the client once on stop", async () => {
+    const logs: string[] = [];
+    const client = new FakeDiscordClient();
+
+    const handle = await startBot({
+      config: makeConfig("ai"),
+      modules: [{ name: "ai", register: () => {} }],
+      client,
+      logWriter: (_level, line) => logs.push(line),
+    });
+
+    expect(handle.loadedModules).toEqual(["ai"]);
+    expect(client.loginToken).toBe("fake-token");
+    expect(
+      logs.some((line) => line.includes("Bot is online") && line.includes("Hiumathy#0001")),
+    ).toBe(true);
+
+    await handle.stop();
+    await handle.stop();
+
+    expect(client.destroyCount).toBe(1);
   });
 });
