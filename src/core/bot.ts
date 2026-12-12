@@ -109,7 +109,12 @@ export async function startBot<TClient extends DiscordClientLike>(
     }
   }
 
-  await client.login(config.token);
+  try {
+    await client.login(config.token);
+  } catch (err) {
+    await shutdown("login-failed");
+    throw err;
+  }
 
   return {
     loadedModules,
