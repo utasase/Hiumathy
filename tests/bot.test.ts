@@ -119,4 +119,27 @@ describe("startBot", () => {
 
     expect(client.destroyCount).toBe(1);
   });
+
+  test("destroys the client and detaches listeners on SIGINT", async () => {
+    const client = new FakeDiscordClient();
+    const signals = new EventEmitter();
+
+    const handle = await startBot({
+      config: makeConfig("ai"),
+      modules: [{ name: "ai", register: () => {} }],
+      client,
+      logWriter: () => {},
+      signals,
+    });
+
+    expect(signals.listenerCount("SIGINT")).toBe(1);
+    expect(signals.listenerCount("SIGTERM")).toBe(1);
+
+    signals.emit("SIGINT");
+    await handle.stop();
+
+    expect(client.destroyCount).toBe(1);
+    expect(signals.listenerCount("SIGINT")).toBe(0);
+    expect(signals.listenerCount("SIGTERM")).toBe(0);
+  });
 });
