@@ -3,6 +3,8 @@ import type { BotConfig, ModuleName } from "./config.ts";
 import { createLogger, type LogWriter } from "./logger.ts";
 import type { BotModule } from "./module.ts";
 
+export type ShutdownSignal = "SIGINT" | "SIGTERM";
+
 export interface DiscordClientLike {
   readonly user?: { readonly tag?: string } | null;
   once(event: string, listener: (...args: unknown[]) => void): unknown;
@@ -10,11 +12,17 @@ export interface DiscordClientLike {
   destroy(): Promise<void> | void;
 }
 
+export interface ProcessSignals {
+  on(signal: ShutdownSignal, listener: () => void): void;
+  off(signal: ShutdownSignal, listener: () => void): void;
+}
+
 export interface StartBotOptions<TClient extends DiscordClientLike> {
   readonly config: BotConfig;
   readonly modules: readonly BotModule<TClient>[];
   readonly client: TClient;
   readonly logWriter?: LogWriter;
+  readonly signals?: ProcessSignals;
 }
 
 export interface BotHandle {
@@ -22,10 +30,12 @@ export interface BotHandle {
   stop(): Promise<void>;
 }
 
+const SHUTDOWN_SIGNALS: readonly ShutdownSignal[] = ["SIGINT", "SIGTERM"];
+
 export async function startBot<TClient extends DiscordClientLike>(
   options: StartBotOptions<TClient>,
 ): Promise<BotHandle> {
-  const { config, modules, client, logWriter } = options;
+  const { config, modules, client, logWriter, signals } = options;
   const logger = createLogger("bot", logWriter);
 
   const modulesByName = new Map<ModuleName, BotModule<TClient>>();
@@ -58,23 +68,46 @@ export async function startBot<TClient extends DiscordClientLike>(
     });
   });
 
-  await client.login(config.token);
-
   let stopPromise: Promise<void> | undefined;
-  const stop = (): Promise<void> => {
+  const signalListeners: Array<[ShutdownSignal, () => void]> = [];
+
+  const shutdown = (reason: string): Promise<void> => {
     if (stopPromise) {
       return stopPromise;
     }
     stopPromise = (async () => {
-      logger.info("Shutting down bot");
+      if (signals) {
+        for (const [signal, listener] of signalListeners) {
+          signals.off(signal, listener);
+        }
+        signalListeners.length = 0;
+      }
+      logger.info("Shutting down bot", { reason });
       await client.destroy();
       logger.info("Bot shut down cleanly");
     })();
     return stopPromise;
   };
 
+  if (signals) {
+    for (const signal of SHUTDOWN_SIGNALS) {
+      const listener = () => {
+        void shutdown(signal);
+      };
+      signalListeners.push([signal, listener]);
+      signals.on(signal, listener);
+    }
+  }
+
+  try {
+    await client.login(config.token);
+  } catch (err) {
+    await shutdown("login-failed");
+    throw err;
+  }
+
   return {
     loadedModules,
-    stop,
+    stop: () => shutdown("shutdown"),
   };
 }

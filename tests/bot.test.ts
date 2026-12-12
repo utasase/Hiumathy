@@ -9,8 +9,12 @@ class FakeDiscordClient extends EventEmitter implements DiscordClientLike {
   user: { tag: string } | null = null;
   loginToken: string | undefined;
   destroyCount = 0;
+  failLoginWith: Error | null = null;
 
   async login(token?: string): Promise<string> {
+    if (this.failLoginWith) {
+      throw this.failLoginWith;
+    }
     this.loginToken = token;
     this.user = { tag: "Hiumathy#0001" };
     this.emit(Events.ClientReady, this);
@@ -81,5 +85,48 @@ describe("startBot", () => {
     await handle.stop();
 
     expect(client.destroyCount).toBe(1);
+  });
+
+  test("destroys the client and detaches listeners on SIGINT", async () => {
+    const client = new FakeDiscordClient();
+    const signals = new EventEmitter();
+
+    const handle = await startBot({
+      config: makeConfig("ai"),
+      modules: [{ name: "ai", register: () => {} }],
+      client,
+      logWriter: () => {},
+      signals,
+    });
+
+    expect(signals.listenerCount("SIGINT")).toBe(1);
+    expect(signals.listenerCount("SIGTERM")).toBe(1);
+
+    signals.emit("SIGINT");
+    await handle.stop();
+
+    expect(client.destroyCount).toBe(1);
+    expect(signals.listenerCount("SIGINT")).toBe(0);
+    expect(signals.listenerCount("SIGTERM")).toBe(0);
+  });
+
+  test("destroys the client and detaches signals if login fails", async () => {
+    const client = new FakeDiscordClient();
+    client.failLoginWith = new Error("invalid token");
+    const signals = new EventEmitter();
+
+    await expect(
+      startBot({
+        config: makeConfig("ai"),
+        modules: [{ name: "ai", register: () => {} }],
+        client,
+        logWriter: () => {},
+        signals,
+      }),
+    ).rejects.toThrow("invalid token");
+
+    expect(client.destroyCount).toBe(1);
+    expect(signals.listenerCount("SIGINT")).toBe(0);
+    expect(signals.listenerCount("SIGTERM")).toBe(0);
   });
 });
