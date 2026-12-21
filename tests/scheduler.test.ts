@@ -176,6 +176,33 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
     expect(seen).toEqual([undefined, 0]);
   });
 
+  test("a job exactly 15 minutes late is missed, and one a millisecond less late still runs", async () => {
+    const received: Job[] = [];
+    await schedule(database.db, {
+      kind: "reminder",
+      runAt: MONDAY_9AM,
+      key: "reminder:15-minutes",
+    });
+    await schedule(database.db, {
+      kind: "reminder",
+      runAt: new Date(MONDAY_9AM.getTime() + 1),
+      key: "reminder:just-under",
+    });
+
+    await runDueJobs(
+      database.db,
+      new Map([["reminder", recordingHandler(received)]]),
+      minutesAfter(MONDAY_9AM, 15),
+      logger,
+    );
+
+    expect(received.length).toBe(1);
+    expect((await storedJobs()).map(({ key, status }) => ({ key, status }))).toEqual([
+      { key: "reminder:15-minutes", status: "missed" },
+      { key: "reminder:just-under", status: "done" },
+    ]);
+  });
+
   test("a job missed by an hour is marked missed and logged without its details", async () => {
     const received: Job[] = [];
     await schedule(database.db, {
