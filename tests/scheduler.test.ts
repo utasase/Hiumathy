@@ -263,6 +263,51 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
     expect(logs[1]).toContain("[ERROR] [scheduler] No handler for scheduled job");
   });
 
+  test("a job that runs past its time limit is failed and stopped, and later jobs still run", async () => {
+    let stuckSignal: AbortSignal | undefined;
+    const received: Job[] = [];
+    const handlers = new Map<string, JobHandler>([
+      [
+        "standings",
+        (_job, signal) => {
+          stuckSignal = signal;
+          return new Promise<void>(() => {});
+        },
+      ],
+      ["bulletin", recordingHandler(received)],
+    ]);
+    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM });
+    await schedule(database.db, { kind: "bulletin", runAt: minutesAfter(MONDAY_9AM, 1) });
+
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 2), logger, 50);
+
+    expect(stuckSignal?.aborted).toBe(true);
+    expect(received.map((job) => job.kind)).toEqual(["bulletin"]);
+    expect((await storedJobs()).map((job) => [job.kind, job.status])).toEqual([
+      ["standings", "failed"],
+      ["bulletin", "done"],
+    ]);
+    const timedOut = logs.find((line) => line.includes("Scheduled job timed out"));
+    expect(timedOut).toContain('"kind":"standings"');
+    expect(timedOut).toContain('"timeLimitMs":50');
+  });
+
+  test("a job that stops as soon as it is out of time is still marked failed", async () => {
+    const handlers = new Map<string, JobHandler>([
+      [
+        "standings",
+        (_job, signal) =>
+          new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve())),
+      ],
+    ]);
+    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM });
+
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger, 50);
+
+    expect((await storedJobs()).map((job) => job.status)).toEqual(["failed"]);
+    expect(logs.some((line) => line.includes("Scheduled job timed out"))).toBe(true);
+  });
+
   test("a failed query in a handler does not put its values in the log", async () => {
     const handlers = new Map<string, JobHandler>([
       [
@@ -385,17 +430,68 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       key: "standings:due",
     });
 
+    let jobStarted = () => {};
+    const started = new Promise<void>((resolve) => {
+      jobStarted = resolve;
+    });
     const scheduler = await startScheduler(
       database.db,
-      new Map([["standings", recordingHandler(received, 20)]]),
+      new Map<string, JobHandler>([
+        [
+          "standings",
+          async (job) => {
+            received.push(job);
+            jobStarted();
+            await Bun.sleep(20);
+          },
+        ],
+      ]),
       logger,
     );
+    await started;
     await scheduler.stop();
 
     expect(received.map((job) => job.kind)).toEqual(["standings"]);
     expect((await storedJobs()).map(({ key, status }) => ({ key, status }))).toEqual([
       { key: "standings:interrupted", status: "failed" },
       { key: "standings:due", status: "done" },
+    ]);
+  });
+
+  test("stop tells the running job to stop and starts no more jobs", async () => {
+    const received: Job[] = [];
+    let jobStarted = () => {};
+    const started = new Promise<void>((resolve) => {
+      jobStarted = resolve;
+    });
+    const handlers = new Map<string, JobHandler>([
+      [
+        "sync",
+        (_job, signal) => {
+          jobStarted();
+          return new Promise<void>((_resolve, reject) =>
+            signal.addEventListener("abort", () => reject(signal.reason)),
+          );
+        },
+      ],
+      ["bulletin", recordingHandler(received)],
+    ]);
+    const now = new Date();
+    await schedule(database.db, { kind: "sync", runAt: minutesAfter(now, -2) });
+    await schedule(database.db, { kind: "bulletin", runAt: minutesAfter(now, -1) });
+
+    const scheduler = await startScheduler(database.db, handlers, logger);
+    await started;
+    const outcome = await Promise.race([
+      scheduler.stop().then(() => "stopped"),
+      Bun.sleep(1000).then(() => "still waiting"),
+    ]);
+
+    expect(outcome).toBe("stopped");
+    expect(received).toEqual([]);
+    expect((await storedJobs()).map((job) => [job.kind, job.status])).toEqual([
+      ["sync", "failed"],
+      ["bulletin", "pending"],
     ]);
   });
 });

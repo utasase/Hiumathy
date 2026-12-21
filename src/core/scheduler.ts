@@ -7,6 +7,8 @@ import { type JobDetails, type JobRepeat, scheduledJobs } from "./schema.ts";
 const MINUTE_MS = 60_000;
 const MAX_LATENESS_MS = 15 * MINUTE_MS;
 const POLL_INTERVAL_MS = MINUTE_MS / 2;
+// Jobs run one at a time, so a handler that never finishes would hold up every later job.
+const JOB_TIME_LIMIT_MS = 2 * MINUTE_MS;
 
 const TIME_ZONE = "America/Chicago";
 const REPEAT_DAYS: Readonly<Record<JobRepeat, number>> = { daily: 1, weekly: 7 };
@@ -29,7 +31,9 @@ export interface RepeatingJob extends Job {
 
 export type NewJob = OneOffJob | RepeatingJob;
 
-export type JobHandler = (job: Job) => Promise<void>;
+// `signal` aborts when the job runs out of time or the bot is shutting down: pass it to fetch and
+// Discord calls so they stop.
+export type JobHandler = (job: Job, signal: AbortSignal) => Promise<void>;
 
 export type HandlersByKind = ReadonlyMap<string, JobHandler>;
 
@@ -201,17 +205,44 @@ async function runJob(
   job: StoredJob,
   now: Date,
   logger: Logger,
+  timeLimitMs: number,
+  stopping: AbortSignal | undefined,
 ): Promise<void> {
   let status: "done" | "failed" = "failed";
   const handler = handlers.get(job.kind);
   if (!handler) {
     logger.error("No handler for scheduled job", jobMeta(job));
   } else {
+    const controller = new AbortController();
+    // On shutdown, only ask the job to stop: one that finishes anyway is still done.
+    const askToStop = () => controller.abort();
+    stopping?.addEventListener("abort", askToStop, { once: true });
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outOfTime = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        reject(controller.signal.reason);
+      }, timeLimitMs);
+    });
     try {
-      await handler({ kind: job.kind, runAt: job.runAt, details: job.details });
-      status = "done";
+      await Promise.race([
+        handler({ kind: job.kind, runAt: job.runAt, details: job.details }, controller.signal),
+        outOfTime,
+      ]);
+      // A handler can finish the moment its time runs out; it still ran out of time.
+      status = timedOut ? "failed" : "done";
     } catch (err) {
-      logger.error("Scheduled job failed", { ...jobMeta(job), error: errorType(err) });
+      if (!timedOut) {
+        logger.error("Scheduled job failed", { ...jobMeta(job), error: errorType(err) });
+      }
+    } finally {
+      clearTimeout(timer);
+      stopping?.removeEventListener("abort", askToStop);
+    }
+    if (timedOut) {
+      logger.error("Scheduled job timed out", { ...jobMeta(job), timeLimitMs });
     }
   }
   // Outside the try: if recording fails, the job stays running and is never blamed or rerun.
@@ -223,13 +254,17 @@ export async function runDueJobs(
   handlers: HandlersByKind,
   now: Date,
   logger: Logger,
+  timeLimitMs: number = JOB_TIME_LIMIT_MS,
+  stopping?: AbortSignal,
 ): Promise<void> {
   await markMissedJobs(db, now, logger);
 
-  let job = await claimNextDueJob(db, now);
-  while (job) {
-    await runJob(db, handlers, job, now, logger);
-    job = await claimNextDueJob(db, now);
+  while (!stopping?.aborted) {
+    const job = await claimNextDueJob(db, now);
+    if (!job) {
+      return;
+    }
+    await runJob(db, handlers, job, now, logger, timeLimitMs, stopping);
   }
 }
 
@@ -247,12 +282,13 @@ export async function startScheduler(
 ): Promise<SchedulerHandle> {
   await failInterruptedJobs(db, new Date(), logger);
 
+  const stopping = new AbortController();
   let inFlight: Promise<void> | undefined;
   const tick = (): void => {
     if (inFlight) {
       return;
     }
-    inFlight = runDueJobs(db, handlers, new Date(), logger)
+    inFlight = runDueJobs(db, handlers, new Date(), logger, JOB_TIME_LIMIT_MS, stopping.signal)
       .catch((err: unknown) => {
         logger.error("Scheduler run failed", { error: errorType(err) });
       })
@@ -267,6 +303,7 @@ export async function startScheduler(
   return {
     async stop() {
       clearInterval(timer);
+      stopping.abort();
       await inFlight;
     },
   };
