@@ -1,44 +1,24 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { SQL } from "bun";
 import { sql } from "drizzle-orm";
 
-import {
-  type DatabaseHandle,
-  MIGRATIONS_FOLDER,
-  openDatabase,
-  runMigrations,
-} from "../src/core/db.ts";
+import { MIGRATIONS_FOLDER, runMigrations } from "../src/core/db.ts";
 
-// Points at a Postgres server we may create and drop databases on:
-// `docker compose up -d` locally, the service container in CI.
-const adminUrl = process.env.TEST_DATABASE_URL?.trim();
-
-if (!adminUrl && process.env.CI) {
-  throw new Error("TEST_DATABASE_URL must be set in CI so database tests run");
-}
+import { createTestDatabase, hasTestDatabase, type TestDatabase } from "./helpers/test-database.ts";
 
 const journal: { entries: unknown[] } = await Bun.file(
   `${MIGRATIONS_FOLDER}/meta/_journal.json`,
 ).json();
 const migrationCount = String(journal.entries.length);
 
-describe.skipIf(!adminUrl)("database (real Postgres)", () => {
-  const dbName = `hiumathy_test_${crypto.randomUUID().replaceAll("-", "")}`;
-  let admin: SQL;
-  let handle: DatabaseHandle;
+describe.skipIf(!hasTestDatabase)("database (real Postgres)", () => {
+  let handle: TestDatabase;
 
   beforeAll(async () => {
-    admin = new SQL(adminUrl as string);
-    await admin.unsafe(`CREATE DATABASE ${dbName}`);
-    const url = new URL(adminUrl as string);
-    url.pathname = `/${dbName}`;
-    handle = openDatabase(url.toString());
+    handle = await createTestDatabase();
   });
 
   afterAll(async () => {
-    await handle?.close();
-    await admin?.unsafe(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
-    await admin?.close();
+    await handle?.drop();
   });
 
   test("applies every migration to an empty database", async () => {

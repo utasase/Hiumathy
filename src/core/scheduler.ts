@@ -1,0 +1,278 @@
+import { and, asc, eq, gt, inArray, lte, type SQL, sql } from "drizzle-orm";
+
+import type { Database, Transaction } from "./db.ts";
+import type { Logger } from "./logger.ts";
+import { type JobDetails, type JobRepeat, scheduledJobs } from "./schema.ts";
+
+const MINUTE_MS = 60_000;
+const MAX_LATENESS_MS = 15 * MINUTE_MS;
+const POLL_INTERVAL_MS = MINUTE_MS / 2;
+
+const TIME_ZONE = "America/Chicago";
+const REPEAT_DAYS: Readonly<Record<JobRepeat, number>> = { daily: 1, weekly: 7 };
+
+export interface Job {
+  readonly kind: string;
+  readonly runAt: Date;
+  readonly details?: JobDetails;
+}
+
+export interface OneOffJob extends Job {
+  readonly key?: string;
+  readonly repeat?: never;
+}
+
+export interface RepeatingJob extends Job {
+  readonly repeat: JobRepeat;
+  readonly key?: never;
+}
+
+export type NewJob = OneOffJob | RepeatingJob;
+
+export type JobHandler = (job: Job) => Promise<void>;
+
+export type HandlersByKind = ReadonlyMap<string, JobHandler>;
+
+export interface SchedulerHandle {
+  stop(): Promise<void>;
+}
+
+type StoredJob = typeof scheduledJobs.$inferSelect;
+
+interface WallClock {
+  readonly year: number;
+  readonly month: number;
+  readonly day: number;
+  readonly hour: number;
+  readonly minute: number;
+  readonly second: number;
+}
+
+const chicagoFormatter = new Intl.DateTimeFormat("en-US", {
+  timeZone: TIME_ZONE,
+  hourCycle: "h23",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
+
+function toChicago(instant: Date): WallClock {
+  const parts: Record<string, number> = {};
+  for (const part of chicagoFormatter.formatToParts(instant)) {
+    if (part.type !== "literal") {
+      parts[part.type] = Number(part.value);
+    }
+  }
+  return {
+    year: parts.year ?? 0,
+    month: parts.month ?? 0,
+    day: parts.day ?? 0,
+    hour: parts.hour ?? 0,
+    minute: parts.minute ?? 0,
+    second: parts.second ?? 0,
+  };
+}
+
+function wallClockAsUtc(wall: WallClock): number {
+  return Date.UTC(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute, wall.second);
+}
+
+function fromChicago(wall: WallClock): Date {
+  const target = wallClockAsUtc(wall);
+  let guess = target;
+  // Two passes settle the UTC offset even when the guess lands across a daylight-saving change.
+  for (let pass = 0; pass < 2; pass++) {
+    guess -= wallClockAsUtc(toChicago(new Date(guess))) - target;
+  }
+  return new Date(guess);
+}
+
+function chicagoDate(instant: Date): string {
+  const { year, month, day } = toChicago(instant);
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+function addChicagoDays(instant: Date, days: number): Date {
+  const wall = toChicago(instant);
+  return fromChicago({ ...wall, day: wall.day + days });
+}
+
+// Returns false if a job with the same key already exists
+export async function schedule(db: Database, job: NewJob): Promise<boolean> {
+  // On spring-forward day 2:00-2:59 does not exist, so every later run would land an hour early.
+  if (job.repeat && toChicago(job.runAt).hour === 2) {
+    throw new Error("Repeating jobs cannot run between 2:00 and 3:00 in Chicago");
+  }
+  return insertJob(db, job);
+}
+
+async function insertJob(db: Database | Transaction, job: NewJob): Promise<boolean> {
+  const inserted = await db
+    .insert(scheduledJobs)
+    .values({
+      kind: job.kind,
+      key: job.key ?? `${job.kind}:${chicagoDate(job.runAt)}`,
+      runAt: job.runAt,
+      details: job.details ?? {},
+      repeat: job.repeat ?? null,
+    })
+    .onConflictDoNothing({ target: scheduledJobs.key })
+    .returning({ id: scheduledJobs.id });
+  return inserted.length === 1;
+}
+
+async function scheduleNextRun(tx: Transaction, job: StoredJob, now: Date): Promise<void> {
+  if (!job.repeat) {
+    return;
+  }
+  let runAt = addChicagoDays(job.runAt, REPEAT_DAYS[job.repeat]);
+  while (runAt <= now) {
+    runAt = addChicagoDays(runAt, REPEAT_DAYS[job.repeat]);
+  }
+  await insertJob(tx, { kind: job.kind, runAt, details: job.details, repeat: job.repeat });
+}
+
+// Sets the final status and queues each repeating job's next run in one transaction,
+// so a crash in between cannot end a repeating job for good.
+async function endJobs(
+  db: Database,
+  where: SQL,
+  status: "done" | "failed" | "missed",
+  now: Date,
+): Promise<StoredJob[]> {
+  return db.transaction(async (tx) => {
+    const ended = await tx.update(scheduledJobs).set({ status }).where(where).returning();
+    for (const job of ended) {
+      await scheduleNextRun(tx, job, now);
+    }
+    return ended;
+  });
+}
+
+// Only the error's type: messages can hold personal data, e.g. a failed query's parameters.
+function errorType(err: unknown): string {
+  return err instanceof Error ? err.constructor.name : typeof err;
+}
+
+function jobMeta(job: StoredJob): Record<string, unknown> {
+  return { id: job.id, kind: job.kind, runAt: job.runAt.toISOString() };
+}
+
+async function claimNextDueJob(db: Database, now: Date): Promise<StoredJob | undefined> {
+  const due = db
+    .select({ id: scheduledJobs.id })
+    .from(scheduledJobs)
+    .where(
+      and(
+        eq(scheduledJobs.status, "pending"),
+        lte(scheduledJobs.runAt, now),
+        gt(scheduledJobs.runAt, missedCutoff(now)),
+      ),
+    )
+    .orderBy(asc(scheduledJobs.runAt), asc(scheduledJobs.id))
+    .limit(1)
+    .for("update", { skipLocked: true });
+  const [claimed] = await db
+    .update(scheduledJobs)
+    .set({ status: "running" })
+    .where(and(inArray(scheduledJobs.id, due), eq(scheduledJobs.status, "pending")))
+    .returning();
+  return claimed;
+}
+
+function missedCutoff(now: Date): Date {
+  return new Date(now.getTime() - MAX_LATENESS_MS);
+}
+
+async function markMissedJobs(db: Database, now: Date, logger: Logger): Promise<void> {
+  const missed = await endJobs(
+    db,
+    sql`${eq(scheduledJobs.status, "pending")} AND ${lte(scheduledJobs.runAt, missedCutoff(now))}`,
+    "missed",
+    now,
+  );
+  for (const job of missed) {
+    // TODO(#17): post this to the action log once it exists.
+    logger.warn("Missed scheduled job", jobMeta(job));
+  }
+}
+
+async function runJob(
+  db: Database,
+  handlers: HandlersByKind,
+  job: StoredJob,
+  now: Date,
+  logger: Logger,
+): Promise<void> {
+  let status: "done" | "failed" = "failed";
+  const handler = handlers.get(job.kind);
+  if (!handler) {
+    logger.error("No handler for scheduled job", jobMeta(job));
+  } else {
+    try {
+      await handler({ kind: job.kind, runAt: job.runAt, details: job.details });
+      status = "done";
+    } catch (err) {
+      logger.error("Scheduled job failed", { ...jobMeta(job), error: errorType(err) });
+    }
+  }
+  // Outside the try: if recording fails, the job stays running and is never blamed or rerun.
+  await endJobs(db, eq(scheduledJobs.id, job.id), status, now);
+}
+
+export async function runDueJobs(
+  db: Database,
+  handlers: HandlersByKind,
+  now: Date,
+  logger: Logger,
+): Promise<void> {
+  await markMissedJobs(db, now, logger);
+
+  let job = await claimNextDueJob(db, now);
+  while (job) {
+    await runJob(db, handlers, job, now, logger);
+    job = await claimNextDueJob(db, now);
+  }
+}
+
+export async function failInterruptedJobs(db: Database, now: Date, logger: Logger): Promise<void> {
+  const interrupted = await endJobs(db, eq(scheduledJobs.status, "running"), "failed", now);
+  for (const job of interrupted) {
+    logger.warn("Scheduled job was interrupted by a restart", jobMeta(job));
+  }
+}
+
+export async function startScheduler(
+  db: Database,
+  handlers: HandlersByKind,
+  logger: Logger,
+): Promise<SchedulerHandle> {
+  await failInterruptedJobs(db, new Date(), logger);
+
+  let inFlight: Promise<void> | undefined;
+  const tick = (): void => {
+    if (inFlight) {
+      return;
+    }
+    inFlight = runDueJobs(db, handlers, new Date(), logger)
+      .catch((err: unknown) => {
+        logger.error("Scheduler run failed", { error: errorType(err) });
+      })
+      .finally(() => {
+        inFlight = undefined;
+      });
+  };
+
+  const timer = setInterval(tick, POLL_INTERVAL_MS);
+  tick();
+
+  return {
+    async stop() {
+      clearInterval(timer);
+      await inFlight;
+    },
+  };
+}

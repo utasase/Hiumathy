@@ -1,0 +1,401 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { sql } from "drizzle-orm";
+
+import { type DatabaseHandle, openDatabase, runMigrations } from "../src/core/db.ts";
+import { createLogger } from "../src/core/logger.ts";
+import {
+  failInterruptedJobs,
+  type Job,
+  type JobHandler,
+  runDueJobs,
+  schedule,
+  startScheduler,
+} from "../src/core/scheduler.ts";
+import { scheduledJobs } from "../src/core/schema.ts";
+
+import { createTestDatabase, hasTestDatabase, type TestDatabase } from "./helpers/test-database.ts";
+
+// Monday 2026-10-19, 9:00 in Chicago (CDT, UTC-5).
+const MONDAY_9AM = new Date("2026-10-19T14:00:00.000Z");
+const MINUTE = 60_000;
+
+function minutesAfter(instant: Date, minutes: number): Date {
+  return new Date(instant.getTime() + minutes * MINUTE);
+}
+
+describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
+  let database: TestDatabase;
+  let secondConnection: DatabaseHandle;
+  let logs: string[];
+  const logger = createLogger("scheduler", (_level, line) => logs.push(line));
+
+  function recordingHandler(received: Job[], delayMs = 0): JobHandler {
+    return async (job) => {
+      received.push(job);
+      await Bun.sleep(delayMs);
+    };
+  }
+
+  async function storedJobs() {
+    return database.db
+      .select({
+        kind: scheduledJobs.kind,
+        key: scheduledJobs.key,
+        runAt: scheduledJobs.runAt,
+        repeat: scheduledJobs.repeat,
+        status: scheduledJobs.status,
+      })
+      .from(scheduledJobs)
+      .orderBy(scheduledJobs.id);
+  }
+
+  beforeAll(async () => {
+    database = await createTestDatabase();
+    await runMigrations(database.db);
+    secondConnection = openDatabase(database.url);
+  });
+
+  afterAll(async () => {
+    await secondConnection?.close();
+    await database?.drop();
+  });
+
+  beforeEach(async () => {
+    logs = [];
+    await database.db.delete(scheduledJobs);
+  });
+
+  test("a due job runs once", async () => {
+    const received: Job[] = [];
+    const handlers = new Map([["standings", recordingHandler(received)]]);
+    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM });
+
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger);
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 2), logger);
+
+    expect(received.length).toBe(1);
+    expect(await storedJobs()).toEqual([
+      {
+        kind: "standings",
+        key: "standings:2026-10-19",
+        runAt: MONDAY_9AM,
+        repeat: null,
+        status: "done",
+      },
+    ]);
+  });
+
+  test("a job that is not due yet does not run", async () => {
+    const received: Job[] = [];
+    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM });
+
+    await runDueJobs(
+      database.db,
+      new Map([["standings", recordingHandler(received)]]),
+      minutesAfter(MONDAY_9AM, -1),
+      logger,
+    );
+
+    expect(received.length).toBe(0);
+    expect((await storedJobs()).map((job) => job.status)).toEqual(["pending"]);
+  });
+
+  test("adding the same job twice keeps one", async () => {
+    const first = await schedule(database.db, {
+      kind: "announcement",
+      runAt: MONDAY_9AM,
+      key: "announcement:42",
+    });
+    const second = await schedule(database.db, {
+      kind: "announcement",
+      runAt: minutesAfter(MONDAY_9AM, 30),
+      key: "announcement:42",
+    });
+
+    expect([first, second]).toEqual([true, false]);
+    expect((await storedJobs()).map((job) => job.runAt)).toEqual([MONDAY_9AM]);
+  });
+
+  test("two runners at the same time run a due job once", async () => {
+    const received: Job[] = [];
+    const handlers = new Map([["standings", recordingHandler(received, 50)]]);
+    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM });
+
+    const now = minutesAfter(MONDAY_9AM, 1);
+    await Promise.all([
+      runDueJobs(database.db, handlers, now, logger),
+      runDueJobs(secondConnection.db, handlers, now, logger),
+    ]);
+
+    expect(received.length).toBe(1);
+    expect((await storedJobs()).map((job) => job.status)).toEqual(["done"]);
+  });
+
+  test("a job missed by 5 minutes still runs, with its details", async () => {
+    const received: Job[] = [];
+    await schedule(database.db, {
+      kind: "reminder",
+      runAt: MONDAY_9AM,
+      key: "reminder:7",
+      details: { groupId: 7 },
+    });
+
+    await runDueJobs(
+      database.db,
+      new Map([["reminder", recordingHandler(received)]]),
+      minutesAfter(MONDAY_9AM, 5),
+      logger,
+    );
+
+    expect(received.map(({ kind, runAt, details }) => ({ kind, runAt, details }))).toEqual([
+      { kind: "reminder", runAt: MONDAY_9AM, details: { groupId: 7 } },
+    ]);
+    expect((await storedJobs()).map((job) => job.status)).toEqual(["done"]);
+  });
+
+  test("a job missed by an hour is marked missed and logged without its details", async () => {
+    const received: Job[] = [];
+    await schedule(database.db, {
+      kind: "reminder",
+      runAt: MONDAY_9AM,
+      key: "reminder:7",
+      details: { note: "private-detail" },
+    });
+
+    await runDueJobs(
+      database.db,
+      new Map([["reminder", recordingHandler(received)]]),
+      minutesAfter(MONDAY_9AM, 60),
+      logger,
+    );
+
+    expect(received.length).toBe(0);
+    expect((await storedJobs()).map((job) => job.status)).toEqual(["missed"]);
+    expect(logs.length).toBe(1);
+    expect(logs[0]).toContain("[WARN] [scheduler] Missed scheduled job");
+    expect(logs[0]).toContain('"kind":"reminder"');
+    expect(logs[0]).not.toContain("private-detail");
+  });
+
+  test("a repeating job schedules its next run when it finishes", async () => {
+    const handlers = new Map([["standings", recordingHandler([])]]);
+    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM, repeat: "weekly" });
+
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger);
+
+    expect(await storedJobs()).toEqual([
+      {
+        kind: "standings",
+        key: "standings:2026-10-19",
+        runAt: MONDAY_9AM,
+        repeat: "weekly",
+        status: "done",
+      },
+      {
+        kind: "standings",
+        key: "standings:2026-10-26",
+        runAt: new Date("2026-10-26T14:00:00.000Z"),
+        repeat: "weekly",
+        status: "pending",
+      },
+    ]);
+  });
+
+  test("a daylight-saving change does not shift a 9:00 job", async () => {
+    // Saturday 2026-10-31 9:00 CDT; clocks fall back on Sunday 2026-11-01.
+    const saturday9am = new Date("2026-10-31T14:00:00.000Z");
+    await schedule(database.db, { kind: "bulletin", runAt: saturday9am, repeat: "daily" });
+
+    await runDueJobs(
+      database.db,
+      new Map([["bulletin", recordingHandler([])]]),
+      minutesAfter(saturday9am, 1),
+      logger,
+    );
+
+    const next = (await storedJobs())[1];
+    expect(next?.key).toBe("bulletin:2026-11-01");
+    // 9:00 CST is 15:00 UTC.
+    expect(next?.runAt).toEqual(new Date("2026-11-01T15:00:00.000Z"));
+  });
+
+  test("a repeating job missed for days resumes at its next future time", async () => {
+    const received: Job[] = [];
+    await schedule(database.db, { kind: "bulletin", runAt: MONDAY_9AM, repeat: "daily" });
+
+    // Thursday 10:00, three days and an hour after the first run was due.
+    await runDueJobs(
+      database.db,
+      new Map([["bulletin", recordingHandler(received)]]),
+      minutesAfter(MONDAY_9AM, 3 * 24 * 60 + 60),
+      logger,
+    );
+
+    expect(received.length).toBe(0);
+    expect((await storedJobs()).map(({ key, status }) => ({ key, status }))).toEqual([
+      { key: "bulletin:2026-10-19", status: "missed" },
+      { key: "bulletin:2026-10-23", status: "pending" },
+    ]);
+  });
+
+  test("a job whose handler throws, or has no handler, is marked failed and logged", async () => {
+    const handlers = new Map<string, JobHandler>([
+      [
+        "standings",
+        async () => {
+          throw new Error("Discord is down");
+        },
+      ],
+    ]);
+    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM });
+    await schedule(database.db, { kind: "unknown", runAt: MONDAY_9AM });
+
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger);
+
+    expect((await storedJobs()).map(({ kind, status }) => ({ kind, status }))).toEqual([
+      { kind: "standings", status: "failed" },
+      { kind: "unknown", status: "failed" },
+    ]);
+    expect(logs.length).toBe(2);
+    expect(logs[0]).toContain("[ERROR] [scheduler] Scheduled job failed");
+    expect(logs[0]).toContain('"error":"Error"');
+    expect(logs[0]).not.toContain("Discord is down");
+    expect(logs[1]).toContain("[ERROR] [scheduler] No handler for scheduled job");
+  });
+
+  test("a failed query in a handler does not put its values in the log", async () => {
+    const handlers = new Map<string, JobHandler>([
+      [
+        "registry",
+        async () => {
+          await database.db.execute(sql`SELECT ${"student@mavs.uta.edu"}::int`);
+        },
+      ],
+    ]);
+    await schedule(database.db, { kind: "registry", runAt: MONDAY_9AM });
+
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger);
+
+    expect((await storedJobs()).map((job) => job.status)).toEqual(["failed"]);
+    expect(logs.length).toBe(1);
+    expect(logs[0]).toContain('"error":"DrizzleQueryError"');
+    expect(logs[0]).not.toContain("student@mavs.uta.edu");
+  });
+
+  test("a job whose handler succeeded is not blamed when recording it fails", async () => {
+    const received: Job[] = [];
+    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM });
+    // Makes saving the "done" status fail, as a database outage after the handler would.
+    await database.db.execute(
+      sql`ALTER TABLE scheduled_jobs ADD CONSTRAINT test_refuse_done CHECK (status <> 'done')`,
+    );
+
+    try {
+      const run = runDueJobs(
+        database.db,
+        new Map([["standings", recordingHandler(received)]]),
+        minutesAfter(MONDAY_9AM, 1),
+        logger,
+      );
+      await expect(run).rejects.toThrow();
+    } finally {
+      await database.db.execute(
+        sql`ALTER TABLE scheduled_jobs DROP CONSTRAINT IF EXISTS test_refuse_done`,
+      );
+    }
+
+    expect(received.length).toBe(1);
+    expect(logs.some((line) => line.includes("Scheduled job failed"))).toBe(false);
+    // Left running, so the next startup fails it instead of running it again.
+    expect((await storedJobs()).map((job) => job.status)).toEqual(["running"]);
+  });
+
+  test("ending a repeating job and queuing its next run happen together or not at all", async () => {
+    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM, repeat: "weekly" });
+    // Makes queuing next week's run fail after the status change, as a crash in between would.
+    await database.db.execute(
+      sql`ALTER TABLE scheduled_jobs ADD CONSTRAINT test_refuse_next_run CHECK (run_at < '2026-10-20')`,
+    );
+
+    try {
+      const run = runDueJobs(
+        database.db,
+        new Map([["standings", recordingHandler([])]]),
+        minutesAfter(MONDAY_9AM, 1),
+        logger,
+      );
+      await expect(run).rejects.toThrow();
+    } finally {
+      await database.db.execute(
+        sql`ALTER TABLE scheduled_jobs DROP CONSTRAINT IF EXISTS test_refuse_next_run`,
+      );
+    }
+
+    // Not "done" with no next run, which would end the weekly job for good.
+    expect((await storedJobs()).map(({ key, status }) => ({ key, status }))).toEqual([
+      { key: "standings:2026-10-19", status: "running" },
+    ]);
+  });
+
+  test("a repeating job between 2:00 and 3:00 in Chicago is refused", async () => {
+    // 2:30 CDT; on spring-forward day 2:00-2:59 does not exist, so later runs would drift.
+    const monday230am = new Date("2026-10-19T07:30:00.000Z");
+
+    await expect(
+      schedule(database.db, { kind: "sync", runAt: monday230am, repeat: "daily" }),
+    ).rejects.toThrow("2:00");
+    expect(await schedule(database.db, { kind: "sync", runAt: monday230am })).toBe(true);
+    expect((await storedJobs()).map(({ repeat }) => repeat)).toEqual([null]);
+  });
+
+  test("a job left running by a crash is marked failed, never rerun", async () => {
+    const received: Job[] = [];
+    await database.db.insert(scheduledJobs).values({
+      kind: "standings",
+      key: "standings:2026-10-19",
+      runAt: MONDAY_9AM,
+      status: "running",
+    });
+
+    await failInterruptedJobs(database.db, minutesAfter(MONDAY_9AM, 1), logger);
+    await runDueJobs(
+      database.db,
+      new Map([["standings", recordingHandler(received)]]),
+      minutesAfter(MONDAY_9AM, 2),
+      logger,
+    );
+
+    expect(received.length).toBe(0);
+    expect((await storedJobs()).map((job) => job.status)).toEqual(["failed"]);
+    expect(logs[0]).toContain("[WARN] [scheduler] Scheduled job was interrupted by a restart");
+  });
+
+  test("startScheduler fails interrupted jobs, runs due jobs at once, and stop waits for them", async () => {
+    const received: Job[] = [];
+    const now = new Date();
+    await database.db.insert(scheduledJobs).values({
+      kind: "standings",
+      key: "standings:interrupted",
+      runAt: minutesAfter(now, -2),
+      status: "running",
+    });
+    await schedule(database.db, {
+      kind: "standings",
+      runAt: minutesAfter(now, -1),
+      key: "standings:due",
+    });
+
+    const scheduler = await startScheduler(
+      database.db,
+      new Map([["standings", recordingHandler(received, 20)]]),
+      logger,
+    );
+    await scheduler.stop();
+
+    expect(received.map((job) => job.kind)).toEqual(["standings"]);
+    expect((await storedJobs()).map(({ key, status }) => ({ key, status }))).toEqual([
+      { key: "standings:interrupted", status: "failed" },
+      { key: "standings:due", status: "done" },
+    ]);
+  });
+});
