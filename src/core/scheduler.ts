@@ -1,7 +1,7 @@
 import { and, asc, eq, gt, inArray, lte, type SQL, sql } from "drizzle-orm";
 
 import type { Database, Transaction } from "./db.ts";
-import type { Logger } from "./logger.ts";
+import { errorType, type Logger } from "./logger.ts";
 import { type JobDetails, type JobRepeat, scheduledJobs } from "./schema.ts";
 
 const MINUTE_MS = 60_000;
@@ -150,11 +150,6 @@ async function endJobs(
     }
     return ended;
   });
-}
-
-// Only the error's type: messages can hold personal data, e.g. a failed query's parameters.
-function errorType(err: unknown): string {
-  return err instanceof Error ? err.constructor.name : typeof err;
 }
 
 function jobMeta(job: StoredJob): Record<string, unknown> {

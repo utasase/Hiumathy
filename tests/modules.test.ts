@@ -37,6 +37,7 @@ describe("feature module stubs", () => {
           config,
           db: drizzle.mock({ schema }),
           logger: createLogger(mod.name, (_level, line) => logs.push(line)),
+          handleJobs: () => {},
         });
       }
     } finally {
