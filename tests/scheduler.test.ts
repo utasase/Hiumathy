@@ -159,6 +159,23 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
     expect((await storedJobs()).map((job) => job.status)).toEqual(["done"]);
   });
 
+  test("a handler always gets details, even for a job added without any", async () => {
+    const seen: unknown[] = [];
+    const handlers = new Map<string, JobHandler>([
+      [
+        "reminder",
+        async (job) => {
+          seen.push(job.details.groupId, Object.keys(job.details).length);
+        },
+      ],
+    ]);
+    await schedule(database.db, { kind: "reminder", runAt: MONDAY_9AM, key: "reminder:none" });
+
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger);
+
+    expect(seen).toEqual([undefined, 0]);
+  });
+
   test("a job missed by an hour is marked missed and logged without its details", async () => {
     const received: Job[] = [];
     await schedule(database.db, {

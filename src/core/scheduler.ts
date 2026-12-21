@@ -38,7 +38,8 @@ export type NewJob = OneOffJob | RepeatingJob;
 
 // `signal` aborts when the job runs out of time or the bot is shutting down: pass it to fetch and
 // Discord calls so they stop.
-export type JobHandler = (job: Job, signal: AbortSignal) => Promise<void>;
+// Every stored job has details, `{}` if none were given.
+export type JobHandler = (job: Required<Job>, signal: AbortSignal) => Promise<void>;
 
 export type HandlersByKind = ReadonlyMap<string, JobHandler>;
 

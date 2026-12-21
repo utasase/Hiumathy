@@ -10,6 +10,11 @@ export type JobRepeat = (typeof JOB_REPEATS)[number];
 
 export type JobDetails = Record<string, unknown>;
 
+// For a CHECK constraint built from the same list the column type uses, so the two can't drift.
+function sqlList(values: readonly string[]) {
+  return sql.raw(values.map((value) => `'${value}'`).join(", "));
+}
+
 export const scheduledJobs = pgTable(
   "scheduled_jobs",
   {
@@ -26,10 +31,7 @@ export const scheduledJobs = pgTable(
   },
   (table) => [
     index("scheduled_jobs_status_run_at_idx").on(table.status, table.runAt),
-    check(
-      "scheduled_jobs_status_check",
-      sql`${table.status} IN ('pending', 'running', 'done', 'failed', 'missed')`,
-    ),
-    check("scheduled_jobs_repeat_check", sql`${table.repeat} IN ('daily', 'weekly')`),
+    check("scheduled_jobs_status_check", sql`${table.status} IN (${sqlList(JOB_STATUSES)})`),
+    check("scheduled_jobs_repeat_check", sql`${table.repeat} IN (${sqlList(JOB_REPEATS)})`),
   ],
 );
