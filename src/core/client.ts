@@ -1,4 +1,4 @@
-import { Client, GatewayIntentBits, type MessageMentionOptions } from "discord.js";
+import { Client, GatewayIntentBits, type MessageMentionOptions, Partials } from "discord.js";
 
 export const REQUIRED_INTENTS = [
   GatewayIntentBits.Guilds,
@@ -20,5 +20,6 @@ export function createDiscordClient(): Client {
       parse: [...(DEFAULT_ALLOWED_MENTIONS.parse ?? [])],
       repliedUser: DEFAULT_ALLOWED_MENTIONS.repliedUser,
     },
+    partials: [Partials.Message, Partials.Channel],
   });
 }
