@@ -2,6 +2,7 @@ CREATE TABLE "scheduled_jobs" (
 	"id" bigserial PRIMARY KEY NOT NULL,
 	"kind" text NOT NULL,
 	"key" text NOT NULL,
+	"series" text,
 	"run_at" timestamp with time zone NOT NULL,
 	"details" jsonb DEFAULT '{}'::jsonb NOT NULL,
 	"repeat" text,

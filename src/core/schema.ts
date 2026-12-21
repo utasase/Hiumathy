@@ -15,8 +15,10 @@ export const scheduledJobs = pgTable(
   {
     id: bigserial("id", { mode: "number" }).primaryKey(),
     kind: text("kind").notNull(),
-    // Stops the same job being added twice, e.g. `standings:2026-10-19`.
+    // Stops the same job being added twice, e.g. `announcement:42` or `standings:2026-10-19`.
     key: text("key").notNull().unique(),
+    // Shared by every run of a repeating job, e.g. `meeting-reminder:group-7`. Null for one-offs.
+    series: text("series"),
     runAt: timestamp("run_at", { withTimezone: true }).notNull(),
     details: jsonb("details").$type<JobDetails>().notNull().default({}),
     repeat: text("repeat", { enum: JOB_REPEATS }),

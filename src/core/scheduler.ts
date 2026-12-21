@@ -19,13 +19,18 @@ export interface Job {
   readonly details?: JobDetails;
 }
 
+// `key` names what makes the job unique, e.g. `announcement:42`, so adding it twice keeps one.
 export interface OneOffJob extends Job {
-  readonly key?: string;
+  readonly key: string;
   readonly repeat?: never;
+  readonly series?: never;
 }
 
+// Each run is keyed `<series>:<Chicago date>`. `series` defaults to the kind, so name it when one
+// kind has several series, e.g. `meeting-reminder:group-7`.
 export interface RepeatingJob extends Job {
   readonly repeat: JobRepeat;
+  readonly series?: string;
   readonly key?: never;
 }
 
@@ -114,11 +119,13 @@ export async function schedule(db: Database, job: NewJob): Promise<boolean> {
 }
 
 async function insertJob(db: Database | Transaction, job: NewJob): Promise<boolean> {
+  const series = job.repeat ? (job.series ?? job.kind) : null;
   const inserted = await db
     .insert(scheduledJobs)
     .values({
       kind: job.kind,
-      key: job.key ?? `${job.kind}:${chicagoDate(job.runAt)}`,
+      key: job.repeat ? `${series}:${chicagoDate(job.runAt)}` : job.key,
+      series,
       runAt: job.runAt,
       details: job.details ?? {},
       repeat: job.repeat ?? null,
@@ -136,7 +143,13 @@ async function scheduleNextRun(tx: Transaction, job: StoredJob, now: Date): Prom
   while (runAt <= now) {
     runAt = addChicagoDays(runAt, REPEAT_DAYS[job.repeat]);
   }
-  await insertJob(tx, { kind: job.kind, runAt, details: job.details, repeat: job.repeat });
+  await insertJob(tx, {
+    kind: job.kind,
+    series: job.series ?? job.kind,
+    runAt,
+    details: job.details,
+    repeat: job.repeat,
+  });
 }
 
 // Sets the final status and queues each repeating job's next run in one transaction,

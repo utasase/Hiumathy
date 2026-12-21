@@ -41,6 +41,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       .select({
         kind: scheduledJobs.kind,
         key: scheduledJobs.key,
+        series: scheduledJobs.series,
         runAt: scheduledJobs.runAt,
         repeat: scheduledJobs.repeat,
         status: scheduledJobs.status,
@@ -68,7 +69,11 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
   test("a due job runs once", async () => {
     const received: Job[] = [];
     const handlers = new Map([["standings", recordingHandler(received)]]);
-    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM });
+    await schedule(database.db, {
+      kind: "standings",
+      runAt: MONDAY_9AM,
+      key: "standings:2026-10-19",
+    });
 
     await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger);
     await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 2), logger);
@@ -78,6 +83,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       {
         kind: "standings",
         key: "standings:2026-10-19",
+        series: null,
         runAt: MONDAY_9AM,
         repeat: null,
         status: "done",
@@ -87,7 +93,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
 
   test("a job that is not due yet does not run", async () => {
     const received: Job[] = [];
-    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM });
+    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM, key: "standings:1" });
 
     await runDueJobs(
       database.db,
@@ -119,7 +125,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
   test("two runners at the same time run a due job once", async () => {
     const received: Job[] = [];
     const handlers = new Map([["standings", recordingHandler(received, 50)]]);
-    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM });
+    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM, key: "standings:1" });
 
     const now = minutesAfter(MONDAY_9AM, 1);
     await Promise.all([
@@ -187,6 +193,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       {
         kind: "standings",
         key: "standings:2026-10-19",
+        series: "standings",
         runAt: MONDAY_9AM,
         repeat: "weekly",
         status: "done",
@@ -194,8 +201,54 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       {
         kind: "standings",
         key: "standings:2026-10-26",
+        series: "standings",
         runAt: new Date("2026-10-26T14:00:00.000Z"),
         repeat: "weekly",
+        status: "pending",
+      },
+    ]);
+  });
+
+  test("repeating jobs of one kind in different series are kept apart, and each repeats", async () => {
+    const received: Job[] = [];
+    const reminder = (series: string) =>
+      schedule(database.db, {
+        kind: "meeting-reminder",
+        series,
+        runAt: MONDAY_9AM,
+        repeat: "weekly",
+      });
+
+    expect(await reminder("meeting-reminder:group-7")).toBe(true);
+    expect(await reminder("meeting-reminder:group-9")).toBe(true);
+    await runDueJobs(
+      database.db,
+      new Map([["meeting-reminder", recordingHandler(received)]]),
+      minutesAfter(MONDAY_9AM, 1),
+      logger,
+    );
+
+    expect(received.length).toBe(2);
+    const rows = (await storedJobs()).map(({ key, series, status }) => ({ key, series, status }));
+    expect(rows).toEqual([
+      {
+        key: "meeting-reminder:group-7:2026-10-19",
+        series: "meeting-reminder:group-7",
+        status: "done",
+      },
+      {
+        key: "meeting-reminder:group-9:2026-10-19",
+        series: "meeting-reminder:group-9",
+        status: "done",
+      },
+      {
+        key: "meeting-reminder:group-7:2026-10-26",
+        series: "meeting-reminder:group-7",
+        status: "pending",
+      },
+      {
+        key: "meeting-reminder:group-9:2026-10-26",
+        series: "meeting-reminder:group-9",
         status: "pending",
       },
     ]);
@@ -247,8 +300,8 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
         },
       ],
     ]);
-    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM });
-    await schedule(database.db, { kind: "unknown", runAt: MONDAY_9AM });
+    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM, key: "standings:1" });
+    await schedule(database.db, { kind: "unknown", runAt: MONDAY_9AM, key: "unknown:1" });
 
     await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger);
 
@@ -276,8 +329,12 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       ],
       ["bulletin", recordingHandler(received)],
     ]);
-    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM });
-    await schedule(database.db, { kind: "bulletin", runAt: minutesAfter(MONDAY_9AM, 1) });
+    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM, key: "standings:1" });
+    await schedule(database.db, {
+      kind: "bulletin",
+      runAt: minutesAfter(MONDAY_9AM, 1),
+      key: "bulletin:1",
+    });
 
     await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 2), logger, 50);
 
@@ -300,7 +357,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
           new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve())),
       ],
     ]);
-    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM });
+    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM, key: "standings:1" });
 
     await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger, 50);
 
@@ -317,7 +374,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
         },
       ],
     ]);
-    await schedule(database.db, { kind: "registry", runAt: MONDAY_9AM });
+    await schedule(database.db, { kind: "registry", runAt: MONDAY_9AM, key: "registry:1" });
 
     await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger);
 
@@ -329,7 +386,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
 
   test("a job whose handler succeeded is not blamed when recording it fails", async () => {
     const received: Job[] = [];
-    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM });
+    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM, key: "standings:1" });
     // Makes saving the "done" status fail, as a database outage after the handler would.
     await database.db.execute(
       sql`ALTER TABLE scheduled_jobs ADD CONSTRAINT test_refuse_done CHECK (status <> 'done')`,
@@ -389,7 +446,9 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
     await expect(
       schedule(database.db, { kind: "sync", runAt: monday230am, repeat: "daily" }),
     ).rejects.toThrow("2:00");
-    expect(await schedule(database.db, { kind: "sync", runAt: monday230am })).toBe(true);
+    expect(await schedule(database.db, { kind: "sync", runAt: monday230am, key: "sync:1" })).toBe(
+      true,
+    );
     expect((await storedJobs()).map(({ repeat }) => repeat)).toEqual([null]);
   });
 
@@ -477,8 +536,12 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       ["bulletin", recordingHandler(received)],
     ]);
     const now = new Date();
-    await schedule(database.db, { kind: "sync", runAt: minutesAfter(now, -2) });
-    await schedule(database.db, { kind: "bulletin", runAt: minutesAfter(now, -1) });
+    await schedule(database.db, { kind: "sync", runAt: minutesAfter(now, -2), key: "sync:1" });
+    await schedule(database.db, {
+      kind: "bulletin",
+      runAt: minutesAfter(now, -1),
+      key: "bulletin:1",
+    });
 
     const scheduler = await startScheduler(database.db, handlers, logger);
     await started;
