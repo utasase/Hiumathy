@@ -116,7 +116,8 @@ export async function startBot<TClient extends DiscordClientLike>(
         signalListeners.length = 0;
       }
       logger.info("Shutting down bot", { reason });
-      // Before Discord, so no job is cut off halfway through a post.
+      // Before Discord: a running job is told to stop and waited for, so it never posts through
+      // a closed client.
       await (await scheduler)?.stop();
       await client.destroy();
       // After Discord, so no new interaction starts a query on a closed pool.
