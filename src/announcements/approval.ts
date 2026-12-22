@@ -14,10 +14,11 @@ import {
 } from "discord.js";
 import { and, eq } from "drizzle-orm";
 
+import { logAction } from "../core/action_logger.ts";
 import type { Database } from "../core/db.ts";
 import type { Logger } from "../core/logger.ts";
-import { isOfficer } from "../core/permissions.ts";
-import { draftedAnnouncements, loggedAnnouncements } from "../core/schema.ts";
+import { isCredited, isOfficer } from "../core/permissions.ts";
+import { draftedAnnouncements } from "../core/schema.ts";
 
 import { SUBMIT_DRAFT_COMMAND_NAME } from "./command.ts";
 
@@ -39,6 +40,7 @@ const BLOCKED_ROLE_TAGS = new Set(["@everyone", "admin", "officers"]);
 const MESSAGES = {
   invalidInteraction: "This announcement action is invalid or has expired.",
   notOfficer: "You do not have permission to approve announcements.",
+  ownDraft: "You can't approve a draft you wrote.",
   invalidChannel: "Select a valid announcement channel.",
 } as const;
 
@@ -46,7 +48,7 @@ const MESSAGES = {
 
 // #region Types
 
-export interface PublishedDetails {
+interface PublishedDetails {
   authorId: string;
   approverId: string;
   targetChannelId: string;
@@ -200,6 +202,20 @@ function buildStatusEmbed(status: DraftStatus): EmbedBuilder {
     );
 }
 
+function buildPublishedLogEmbed(details: PublishedDetails): EmbedBuilder {
+  const { authorId, approverId, targetChannelId, messageUrl } = details;
+
+  return new EmbedBuilder()
+    .setColor(0x2ecc71)
+    .setTitle("📢 Announcement Published")
+    .setDescription(`<@${authorId}>’s message was approved by <@${approverId}>.`)
+    .addFields(
+      { name: "Channel", value: `<#${targetChannelId}>`, inline: true },
+      { name: "Message", value: `[Jump to announcement](${messageUrl})`, inline: true },
+    )
+    .setTimestamp();
+}
+
 function buildApprovalRow(draftMessageId: string): ActionRowBuilder<ButtonBuilder> {
   const button = new ButtonBuilder()
     .setCustomId(`${APPROVAL_BUTTON_PREFIX}${draftMessageId}`)
@@ -320,7 +336,7 @@ export async function handleDraftEdited(
 export async function handleApprovalButton(
   interaction: ButtonInteraction,
   officerRoleId: string,
-  _db: Database,
+  db: Database,
 ): Promise<boolean> {
   if (!interaction.customId.startsWith(APPROVAL_BUTTON_PREFIX)) return false;
 
@@ -328,6 +344,16 @@ export async function handleApprovalButton(
   if (!ids) return true;
 
   const [draftMessageId] = ids;
+
+  const [row] = await db.select().from(draftedAnnouncements).where(byDraft(draftMessageId));
+  if (!row) {
+    await replyEphemeral(interaction, { content: MESSAGES.invalidInteraction });
+    return true;
+  }
+  if (isCredited(interaction.user.id, [row.authorId])) {
+    await replyEphemeral(interaction, { content: MESSAGES.ownDraft });
+    return true;
+  }
 
   // Carry this public reply's ID through the ephemeral confirmation steps.
   const botReplyId = interaction.message.id;
@@ -380,7 +406,7 @@ export async function handleConfirmAnnouncement(
   officerRoleId: string,
   db: Database,
   logger: Logger,
-  onPublished?: (details: PublishedDetails) => Promise<unknown>,
+  actionLogChannelId: string,
 ): Promise<boolean> {
   if (interaction.customId.startsWith(CANCEL_BUTTON_PREFIX)) {
     await interaction.update({
@@ -410,6 +436,12 @@ export async function handleConfirmAnnouncement(
   let claimed = false;
   let posted = false;
   try {
+    const [current] = await db.select().from(draftedAnnouncements).where(byDraft(draftMessageId));
+    if (current && isCredited(interaction.user.id, [current.authorId])) {
+      await finish(MESSAGES.ownDraft);
+      return true;
+    }
+
     // Only one caller can move a draft from pending to publishing.
     const [draft] = await db
       .update(draftedAnnouncements)
@@ -482,9 +514,26 @@ export async function handleConfirmAnnouncement(
     // Each follow-up is separate, so one failing doesn't skip the others.
     const followUps = await Promise.allSettled([
       (async () =>
-        db
-          .insert(loggedAnnouncements)
-          .values({ draftId: draft.id, approverId: interaction.user.id }))(),
+        logAction(
+          db,
+          interaction.client,
+          actionLogChannelId,
+          {
+            actorId: interaction.user.id,
+            action: "announcement.approve",
+            targetId: String(draft.id),
+          },
+          {
+            embeds: [
+              buildPublishedLogEmbed({
+                authorId: draft.authorId,
+                approverId: interaction.user.id,
+                targetChannelId,
+                messageUrl: announcement.url,
+              }),
+            ],
+          },
+        ))(),
       (async () =>
         botReply.edit({
           content: null,
@@ -500,13 +549,6 @@ export async function handleConfirmAnnouncement(
           ],
           components: [],
           allowedMentions: { parse: [] },
-        }))(),
-      (async () =>
-        onPublished?.({
-          authorId: draft.authorId,
-          approverId: interaction.user.id,
-          targetChannelId,
-          messageUrl: announcement.url,
         }))(),
     ]);
     for (const result of followUps) {

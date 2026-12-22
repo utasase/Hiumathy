@@ -20,6 +20,9 @@ import { SUBMIT_DRAFT_COMMAND_NAME } from "../src/announcements/command.ts";
 import { announcementsModule } from "../src/announcements/index.ts";
 
 const OFFICER_ROLE = "100000000000000001";
+const LOG_CHANNEL = "100000000000000003";
+const AUTHOR = "100000000000000020";
+const APPROVER = "100000000000000040";
 const MEMBER_ROLE = "100000000000000002";
 const BOT = { id: "100000000000000099", username: "Hiumathy" };
 const logger = createLogger("announcements.test", () => {});
@@ -91,6 +94,7 @@ describe("non-officers", () => {
       OFFICER_ROLE,
       db,
       logger,
+      LOG_CHANNEL,
     );
     expect(interaction.reply).toHaveBeenCalledWith(denied);
   });
@@ -130,7 +134,7 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
     const botReplyId = "100000000000000012";
     await handle.db.insert(schema.draftedAnnouncements).values({
       draftMessageId: draftId,
-      authorId: "100000000000000020",
+      authorId: AUTHOR,
       sourceChannelId: "100000000000000021",
     });
 
@@ -151,13 +155,15 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
       send: mock(async (_options: unknown) => announcement),
       messages: { fetch: async () => announcement },
     };
+    const logChannel = { id: LOG_CHANNEL, isSendable: () => true, send: mock(async () => ({})) };
+    const fetchChannel = async (id: string) => (id === LOG_CHANNEL ? logChannel : channel);
 
-    async function confirm() {
+    async function confirm(userId = APPROVER) {
       const interaction = {
         customId: `announcement:confirm:${draftId}:${channelId}:${botReplyId}`,
         guildId: "100000000000000003",
         member: { roles: [OFFICER_ROLE] },
-        user: { id: "100000000000000040" },
+        user: { id: userId },
         message: { createdTimestamp: Date.now() },
         channel: {
           messages: {
@@ -165,7 +171,7 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
               message === draftId ? draft : botReply,
           },
         },
-        client: { user: BOT, channels: { fetch: async () => channel } },
+        client: { user: BOT, channels: { fetch: fetchChannel } },
         reply: mock(async () => {}),
         deferUpdate: mock(async () => {}),
         editReply: mock(async (_options: { content: string }) => {}),
@@ -175,8 +181,26 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
         OFFICER_ROLE,
         handle.db,
         logger,
+        LOG_CHANNEL,
       );
       return interaction.editReply.mock.calls[0]?.[0].content;
+    }
+
+    async function pressApprove(userId: string) {
+      const interaction = {
+        customId: `announcement:approve:${draftId}`,
+        guildId: "100000000000000003",
+        member: { roles: [OFFICER_ROLE] },
+        user: { id: userId },
+        message: { id: botReplyId, embeds: [] },
+        reply: mock(async (_options: { content: string }) => {}),
+      };
+      await handleApprovalButton(
+        interaction as unknown as ButtonInteraction,
+        OFFICER_ROLE,
+        handle.db,
+      );
+      return interaction.reply.mock.calls[0]?.[0].content;
     }
 
     const row = async () => {
@@ -187,11 +211,29 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
       return found;
     };
 
-    return { draftId, draft, channel, announcement, confirm, row };
+    const logEntries = async () => {
+      const draftRow = await row();
+      return handle.db
+        .select()
+        .from(schema.actionLog)
+        .where(eq(schema.actionLog.targetId, String(draftRow?.id)));
+    };
+
+    return {
+      draftId,
+      draft,
+      channel,
+      logChannel,
+      announcement,
+      confirm,
+      pressApprove,
+      row,
+      logEntries,
+    };
   }
 
   test("two approvals at once post only one announcement", async () => {
-    const { channel, confirm, row } = await setup();
+    const { channel, confirm, row, logEntries } = await setup();
 
     const replies = await Promise.all([confirm(), confirm()]);
 
@@ -199,6 +241,36 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
     expect(replies.filter((r) => r?.includes("successfully"))).toHaveLength(1);
     expect(replies.filter((r) => r?.includes("already published"))).toHaveLength(1);
     expect((await row())?.status).toBe("published");
+    expect(await logEntries()).toHaveLength(1);
+  });
+
+  test("the draft's author cannot approve it and nothing changes", async () => {
+    const { channel, confirm, pressApprove, row, logEntries } = await setup();
+
+    expect(await pressApprove(AUTHOR)).toBe("You can't approve a draft you wrote.");
+    expect(await confirm(AUTHOR)).toBe("You can't approve a draft you wrote.");
+
+    expect(channel.send).not.toHaveBeenCalled();
+    expect((await row())?.status).toBe("pending");
+    expect(await logEntries()).toEqual([]);
+  });
+
+  test("another officer can press Approve", async () => {
+    const { pressApprove } = await setup();
+    expect(await pressApprove(APPROVER)).toBe("Select a channel to publish this draft to.");
+  });
+
+  test("every approval appears in the action log", async () => {
+    const { logChannel, confirm, row, logEntries } = await setup();
+    await confirm();
+
+    const [entry] = await logEntries();
+    expect(entry).toMatchObject({
+      actorId: APPROVER,
+      action: "announcement.approve",
+      targetId: String((await row())?.id),
+    });
+    expect(logChannel.send).toHaveBeenCalledTimes(1);
   });
 
   test("resets drafts left publishing during module registration", async () => {
@@ -221,12 +293,49 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
         ANNOUNCEMENTS_CHANNEL_ID: "100000000000000004",
         ANNOUNCEMENT_SCREENING_CHANNEL_ID: "100000000000000005",
         HOUSE_ROLE_IDS: "pokemon:100000000000000010",
+        HOUSE_LEADER_ROLE_IDS: "pokemon:100000000000000020",
       }),
       db: handle.db,
       logger,
     });
 
     expect((await row())?.status).toBe("pending");
+  });
+
+  test("the registered module refuses a non-officer's Confirm click", async () => {
+    const client = new EventEmitter();
+    await announcementsModule.register({
+      client: client as unknown as Client,
+      config: loadConfig({
+        HIUMATHY_TOKEN: "fake-token",
+        DATABASE_URL: "postgres://postgres:postgres@localhost:5432/hiumathy",
+        LLM_BASE_URL: "https://api.example.com/v1",
+        LLM_MODEL: "test-model",
+        OFFICERS_ROLE_ID: OFFICER_ROLE,
+        MEMBERS_ROLE_ID: MEMBER_ROLE,
+        ACTION_LOG_CHANNEL_ID: LOG_CHANNEL,
+        ANNOUNCEMENTS_CHANNEL_ID: "100000000000000004",
+        ANNOUNCEMENT_SCREENING_CHANNEL_ID: "100000000000000005",
+        HOUSE_ROLE_IDS: "pokemon:100000000000000010",
+        HOUSE_LEADER_ROLE_IDS: "pokemon:100000000000000020",
+      }),
+      db: handle.db,
+      logger,
+    });
+
+    const reply = Promise.withResolvers<{ content: string }>();
+    client.emit("interactionCreate", {
+      isMessageContextMenuCommand: () => false,
+      isButton: () => true,
+      customId: "announcement:confirm:100000000000000010:100000000000000011:100000000000000012",
+      guildId: "100000000000000003",
+      member: { roles: [MEMBER_ROLE] },
+      reply: async (options: { content: string }) => reply.resolve(options),
+    });
+
+    expect((await reply.promise).content).toBe(
+      "You do not have permission to approve announcements.",
+    );
   });
 
   test("a later second approval changes nothing", async () => {

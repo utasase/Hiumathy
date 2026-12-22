@@ -1,7 +1,6 @@
 import { Events } from "discord.js";
 import { eq } from "drizzle-orm";
 
-import { logPublishedAnnouncement } from "../core/action_logger.ts";
 import type { BotModule } from "../core/module.ts";
 import { draftedAnnouncements } from "../core/schema.ts";
 
@@ -78,8 +77,12 @@ export const announcementsModule: BotModule = {
           if (await handleApprovalButton(interaction, officersRoleId, db)) {
             return;
           }
-          await handleConfirmAnnouncement(interaction, officersRoleId, db, logger, (details) =>
-            logPublishedAnnouncement(client, config.channels, details),
+          await handleConfirmAnnouncement(
+            interaction,
+            officersRoleId,
+            db,
+            logger,
+            config.channels.actionLog,
           );
         })().catch(onError("Failed to handle announcement button"));
         return;

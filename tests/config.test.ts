@@ -16,6 +16,7 @@ function makeValidEnv(
     ANNOUNCEMENTS_CHANNEL_ID: "100000000000000004",
     ANNOUNCEMENT_SCREENING_CHANNEL_ID: "100000000000000005",
     HOUSE_ROLE_IDS: "pokemon:100000000000000010, kirby:100000000000000011",
+    HOUSE_LEADER_ROLE_IDS: "pokemon:100000000000000020, kirby:100000000000000021",
     ...overrides,
   };
 }
@@ -37,6 +38,10 @@ describe("loadConfig", () => {
         houses: {
           pokemon: "100000000000000010",
           kirby: "100000000000000011",
+        },
+        houseLeaders: {
+          pokemon: "100000000000000020",
+          kirby: "100000000000000021",
         },
       },
       channels: {
@@ -77,6 +82,7 @@ describe("loadConfig", () => {
       "ANNOUNCEMENTS_CHANNEL_ID is required",
       "ANNOUNCEMENT_SCREENING_CHANNEL_ID is required",
       "HOUSE_ROLE_IDS is required",
+      "HOUSE_LEADER_ROLE_IDS is required",
     ]);
   });
 
@@ -104,6 +110,7 @@ describe("loadConfig", () => {
           ANNOUNCEMENTS_CHANNEL_ID: "bad-announcement-id",
           ANNOUNCEMENT_SCREENING_CHANNEL_ID: "bad-screening-id",
           HOUSE_ROLE_IDS: "pokemon:bad-id,broken-entry",
+          HOUSE_LEADER_ROLE_IDS: "kirby:also-bad",
         }),
       );
     } catch (err) {
@@ -118,6 +125,28 @@ describe("loadConfig", () => {
       "ANNOUNCEMENT_SCREENING_CHANNEL_ID must be a numeric Discord ID (17-20 digits)",
       'HOUSE_ROLE_IDS role ID for "pokemon" must be a numeric Discord ID (17-20 digits)',
       'HOUSE_ROLE_IDS entry "broken-entry" must follow the format name:roleId',
+      'HOUSE_LEADER_ROLE_IDS role ID for "kirby" must be a numeric Discord ID (17-20 digits)',
+    ]);
+  });
+
+  test("names HOUSE_LEADER_ROLE_IDS in empty, badly named and duplicate house errors", () => {
+    const issuesFor = (value: string): readonly string[] => {
+      try {
+        loadConfig(makeValidEnv({ HOUSE_LEADER_ROLE_IDS: value }));
+      } catch (err) {
+        return (err as ConfigError).issues;
+      }
+      return [];
+    };
+
+    expect(issuesFor(" , ")).toEqual([
+      "HOUSE_LEADER_ROLE_IDS must contain at least one name:roleId pair",
+    ]);
+    expect(issuesFor("poke mon:100000000000000020")).toEqual([
+      'HOUSE_LEADER_ROLE_IDS house name "poke mon" must use lowercase letters, digits, hyphens, or underscores',
+    ]);
+    expect(issuesFor("kirby:100000000000000020,Kirby:100000000000000021")).toEqual([
+      'HOUSE_LEADER_ROLE_IDS contains duplicate house name "kirby"',
     ]);
   });
 
