@@ -24,3 +24,12 @@ export function isGroupLead(actorRoleIds: readonly string[], groupLeadRoleId: st
 export function isCredited(actorId: string, creditedUserIds: readonly string[]): boolean {
   return creditedUserIds.includes(actorId);
 }
+
+export function canApprovePoints(
+  actorId: string,
+  actorRoleIds: readonly string[],
+  officerRoleId: string,
+  creditedUserIds: readonly string[],
+): boolean {
+  return isOfficer(actorRoleIds, officerRoleId) && !isCredited(actorId, creditedUserIds);
+}

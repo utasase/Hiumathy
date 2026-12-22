@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
 
-import { isCredited, isGroupLead, isHouseLeader, isOfficer } from "../src/core/permissions.ts";
+import {
+  canApprovePoints,
+  isCredited,
+  isGroupLead,
+  isHouseLeader,
+  isOfficer,
+} from "../src/core/permissions.ts";
 
 const OFFICER_ROLE = "100000000000000001";
 const MEMBER_ROLE = "100000000000000002";
@@ -48,5 +54,25 @@ describe("isCredited", () => {
 
   test("is false for someone not credited", () => {
     expect(isCredited(officer, [submitter, tagged])).toBe(false);
+  });
+});
+
+describe("canApprovePoints", () => {
+  const submitter = "200000000000000001";
+  const tagged = "200000000000000002";
+  const officer = "200000000000000003";
+  const credited = [submitter, tagged];
+
+  test("is true for an officer who is not credited", () => {
+    expect(canApprovePoints(officer, [OFFICER_ROLE], OFFICER_ROLE, credited)).toBe(true);
+  });
+
+  test("is false for an officer who submitted or is tagged on the item", () => {
+    expect(canApprovePoints(submitter, [OFFICER_ROLE], OFFICER_ROLE, credited)).toBe(false);
+    expect(canApprovePoints(tagged, [OFFICER_ROLE], OFFICER_ROLE, credited)).toBe(false);
+  });
+
+  test("is false for a non-officer", () => {
+    expect(canApprovePoints(officer, [MEMBER_ROLE], OFFICER_ROLE, credited)).toBe(false);
   });
 });
