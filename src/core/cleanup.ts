@@ -1,7 +1,7 @@
 // Deletes personal data past the limits in #45. Each table that holds personal data adds its
 // limit here when it is created.
 
-import { and, eq, inArray, lte, max, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, lte, max, notInArray, sql } from "drizzle-orm";
 
 import { postAction } from "./action_logger.ts";
 import type { Database } from "./db.ts";
@@ -17,21 +17,23 @@ const ANNOUNCEMENT_APPROVE = "announcement.approve";
 export interface DeletedCounts {
   readonly publishedDrafts: number;
   readonly actionLogEntries: number;
+  readonly unpublishedDrafts: number;
 }
 
-function yearBefore(now: Date): Date {
+function monthsBefore(now: Date, months: number): Date {
   const cutoff = new Date(now);
-  cutoff.setUTCFullYear(cutoff.getUTCFullYear() - 1);
-  // Feb 29 has no match a year earlier and rolls to Mar 1; step back to Feb 28 so nothing is
-  // deleted a day early.
-  if (cutoff.getUTCMonth() !== now.getUTCMonth()) {
+  cutoff.setUTCMonth(cutoff.getUTCMonth() - months);
+  // A day the earlier month lacks (Mar 31 to "Feb 31", Feb 29 to "Feb 29" a year back) rolls
+  // into the next month; step back to that month's last day so nothing is deleted early.
+  if (cutoff.getUTCDate() !== now.getUTCDate()) {
     cutoff.setUTCDate(0);
   }
   return cutoff;
 }
 
 export async function deleteExpiredData(db: Database, now: Date): Promise<DeletedCounts> {
-  const cutoff = yearBefore(now);
+  const cutoff = monthsBefore(now, 12);
+  const monthCutoff = monthsBefore(now, 1);
   return db.transaction(async (tx) => {
     // Drafts have no publish time of their own: it is their latest approval. A draft re-approved
     // after an edit counts from the newest one.
@@ -41,7 +43,8 @@ export async function deleteExpiredData(db: Database, now: Date): Promise<Delete
       .where(eq(actionLog.action, ANNOUNCEMENT_APPROVE))
       .groupBy(actionLog.targetId)
       .having(lte(max(actionLog.createdAt), cutoff));
-    // Before the action log delete below, which removes the approvals drafts are judged by.
+    // Both draft deletes come before the action log delete, which removes the approvals they
+    // are judged by.
     const drafts = await tx
       .delete(draftedAnnouncements)
       .where(
@@ -51,11 +54,31 @@ export async function deleteExpiredData(db: Database, now: Date): Promise<Delete
         ),
       )
       .returning({ id: draftedAnnouncements.id });
+    // A pending draft was never published or was edited after publishing; its newest activity
+    // is its creation or its latest approval. `publishing` drafts are reset at startup instead.
+    const approvedSinceMonthCutoff = tx
+      .select({ draftId: actionLog.targetId })
+      .from(actionLog)
+      .where(and(eq(actionLog.action, ANNOUNCEMENT_APPROVE), gt(actionLog.createdAt, monthCutoff)));
+    const unpublished = await tx
+      .delete(draftedAnnouncements)
+      .where(
+        and(
+          eq(draftedAnnouncements.status, "pending"),
+          lte(draftedAnnouncements.createdAt, monthCutoff),
+          notInArray(sql`${draftedAnnouncements.id}::text`, approvedSinceMonthCutoff),
+        ),
+      )
+      .returning({ id: draftedAnnouncements.id });
     const entries = await tx
       .delete(actionLog)
       .where(lte(actionLog.createdAt, cutoff))
       .returning({ id: actionLog.id });
-    return { publishedDrafts: drafts.length, actionLogEntries: entries.length };
+    return {
+      publishedDrafts: drafts.length,
+      actionLogEntries: entries.length,
+      unpublishedDrafts: unpublished.length,
+    };
   });
 }
 
@@ -70,7 +93,15 @@ function summarize(deleted: DeletedCounts): string {
     "published announcement drafts",
   );
   const entries = count(deleted.actionLogEntries, "action log entry", "action log entries");
-  return `Data cleanup: deleted ${drafts} and ${entries} older than 1 year.`;
+  const unpublished = count(
+    deleted.unpublishedDrafts,
+    "unpublished announcement draft",
+    "unpublished announcement drafts",
+  );
+  return (
+    `Data cleanup: deleted ${drafts} and ${entries} older than 1 year, ` +
+    `and ${unpublished} older than 1 month.`
+  );
 }
 
 // Runs on every startup, whichever modules are enabled. The daily run is keyed by its date, so

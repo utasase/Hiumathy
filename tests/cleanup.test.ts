@@ -15,6 +15,8 @@ const NOW = new Date("2026-10-19T14:00:00.000Z");
 const ONE_YEAR_AGO = new Date("2025-10-19T14:00:00.000Z");
 const DAY = 24 * 60 * 60_000;
 const DAYS_364_AGO = new Date(NOW.getTime() - 364 * DAY);
+const ONE_MONTH_AGO = new Date("2026-09-19T14:00:00.000Z");
+const TWO_MONTHS_AGO = new Date("2026-08-19T14:00:00.000Z");
 const ACTION_LOG_CHANNEL_ID = "100000000000000003";
 const OFFICER_ID = "200000000000000003";
 
@@ -63,7 +65,11 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
     await handler({ kind: DATA_CLEANUP_JOB, runAt, details: {} }, new AbortController().signal);
   }
 
-  async function addDraft(name: string, status: "pending" | "published"): Promise<number> {
+  async function addDraft(
+    name: string,
+    status: "pending" | "published",
+    createdAt: Date = new Date(ONE_YEAR_AGO.getTime() - 30 * DAY),
+  ): Promise<number> {
     const [draft] = await database.db
       .insert(draftedAnnouncements)
       .values({
@@ -71,7 +77,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
         authorId: "200000000000000001",
         sourceChannelId: "200000000000000002",
         status,
-        createdAt: new Date(ONE_YEAR_AGO.getTime() - 30 * DAY),
+        createdAt,
       })
       .returning({ id: draftedAnnouncements.id });
     if (!draft) {
@@ -128,7 +134,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
     const reapproved = await addDraft("re-approved-recently", "published");
     await approve(reapproved, new Date(ONE_YEAR_AGO.getTime() - DAY));
     await approve(reapproved, new Date(NOW.getTime() - DAY));
-    await addDraft("never-published", "pending");
+    await addDraft("never-published", "pending", new Date(NOW.getTime() - DAY));
 
     const deleted = await deleteExpiredData(database.db, NOW);
 
@@ -148,7 +154,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
 
     const deleted = await deleteExpiredData(database.db, NOW);
 
-    expect(deleted).toEqual({ publishedDrafts: 0, actionLogEntries: 2 });
+    expect(deleted).toEqual({ publishedDrafts: 0, actionLogEntries: 2, unpublishedDrafts: 0 });
     expect(await remainingActionTargets()).toEqual(["364-days", "yesterday"]);
   });
 
@@ -158,8 +164,39 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
 
     const deleted = await deleteExpiredData(database.db, new Date("2028-02-29T10:00:00.000Z"));
 
-    expect(deleted).toEqual({ publishedDrafts: 0, actionLogEntries: 1 });
+    expect(deleted).toEqual({ publishedDrafts: 0, actionLogEntries: 1, unpublishedDrafts: 0 });
     expect(await remainingActionTargets()).toEqual(["feb-28-after-cutoff"]);
+  });
+
+  test("deletes unpublished drafts with no activity for a month and keeps the rest", async () => {
+    await addDraft("never-published-a-month-ago", "pending", ONE_MONTH_AGO);
+    const aDayShort = new Date(ONE_MONTH_AGO.getTime() + DAY);
+    await addDraft("never-published-a-day-short", "pending", aDayShort);
+    const editedLongAgo = await addDraft("edited-old-approval", "pending", TWO_MONTHS_AGO);
+    await approve(editedLongAgo, TWO_MONTHS_AGO);
+    const editedRecently = await addDraft("edited-recent-approval", "pending", TWO_MONTHS_AGO);
+    await approve(editedRecently, new Date(NOW.getTime() - 14 * DAY));
+    const published = await addDraft("published-2-months-ago", "published", TWO_MONTHS_AGO);
+    await approve(published, TWO_MONTHS_AGO);
+
+    const deleted = await deleteExpiredData(database.db, NOW);
+
+    expect(deleted).toEqual({ publishedDrafts: 0, actionLogEntries: 0, unpublishedDrafts: 2 });
+    expect(await remainingDrafts()).toEqual([
+      "draft-edited-recent-approval",
+      "draft-never-published-a-day-short",
+      "draft-published-2-months-ago",
+    ]);
+  });
+
+  test("one month before March 31 is the end of February", async () => {
+    await addDraft("feb-28-at-cutoff", "pending", new Date("2027-02-28T10:00:00.000Z"));
+    await addDraft("feb-28-after-cutoff", "pending", new Date("2027-02-28T10:00:00.001Z"));
+
+    const deleted = await deleteExpiredData(database.db, new Date("2027-03-31T10:00:00.000Z"));
+
+    expect(deleted.unpublishedDrafts).toBe(1);
+    expect(await remainingDrafts()).toEqual(["draft-feb-28-after-cutoff"]);
   });
 
   test("a cleanup run posts only the counts to the action log", async () => {
@@ -173,7 +210,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
       {
         content:
           "Data cleanup: deleted 1 published announcement draft and 1 action log entry " +
-          "older than 1 year.",
+          "older than 1 year, and 0 unpublished announcement drafts older than 1 month.",
         allowedMentions: { parse: [] },
       },
     ]);
@@ -186,7 +223,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
       {
         content:
           "Data cleanup: deleted 0 published announcement drafts and 0 action log entries " +
-          "older than 1 year.",
+          "older than 1 year, and 0 unpublished announcement drafts older than 1 month.",
         allowedMentions: { parse: [] },
       },
     ]);
