@@ -6,7 +6,7 @@ import { loadConfig } from "../src/core/config.ts";
 import { runMigrations } from "../src/core/db.ts";
 import { createLogger } from "../src/core/logger.ts";
 import type { BotContext } from "../src/core/module.ts";
-import { draftedAnnouncements, loggedAnnouncements, scheduledJobs } from "../src/core/schema.ts";
+import { actionLog, draftedAnnouncements, scheduledJobs } from "../src/core/schema.ts";
 
 import { createTestDatabase, hasTestDatabase, type TestDatabase } from "./helpers/test-database.ts";
 
@@ -14,7 +14,9 @@ import { createTestDatabase, hasTestDatabase, type TestDatabase } from "./helper
 const NOW = new Date("2026-10-19T14:00:00.000Z");
 const ONE_YEAR_AGO = new Date("2025-10-19T14:00:00.000Z");
 const DAY = 24 * 60 * 60_000;
+const DAYS_364_AGO = new Date(NOW.getTime() - 364 * DAY);
 const ACTION_LOG_CHANNEL_ID = "100000000000000003";
+const OFFICER_ID = "200000000000000003";
 
 const config = loadConfig({
   HIUMATHY_TOKEN: "fake-token",
@@ -36,7 +38,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
 
   // A Discord client whose only channel is the action log, recording what is posted there.
   function contextAt(): BotContext {
-    const actionLog = {
+    const actionLogChannel = {
       id: ACTION_LOG_CHANNEL_ID,
       isSendable: () => true,
       send: async (payload: unknown) => {
@@ -46,7 +48,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
     };
     const client = {
       channels: {
-        fetch: async (id: string) => (id === ACTION_LOG_CHANNEL_ID ? actionLog : null),
+        fetch: async (id: string) => (id === ACTION_LOG_CHANNEL_ID ? actionLogChannel : null),
       },
     } as unknown as Client;
     return { client, config, db: database.db, logger: createLogger("core", () => {}) };
@@ -61,31 +63,47 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
     await handler({ kind: DATA_CLEANUP_JOB, runAt, details: {} }, new AbortController().signal);
   }
 
-  async function addApproval(approverId: string, createdAt: Date): Promise<void> {
+  async function addDraft(name: string, status: "pending" | "published"): Promise<number> {
     const [draft] = await database.db
       .insert(draftedAnnouncements)
       .values({
-        draftMessageId: `draft-${approverId}`,
+        draftMessageId: `draft-${name}`,
         authorId: "200000000000000001",
         sourceChannelId: "200000000000000002",
-        status: "published",
-        createdAt,
+        status,
+        createdAt: new Date(ONE_YEAR_AGO.getTime() - 30 * DAY),
       })
       .returning({ id: draftedAnnouncements.id });
     if (!draft) {
       throw new Error("draft insert returned no row");
     }
-    await database.db
-      .insert(loggedAnnouncements)
-      .values({ draftId: draft.id, approverId, createdAt });
+    return draft.id;
   }
 
-  async function remainingApprovers(): Promise<string[]> {
+  async function addAction(action: string, targetId: string, createdAt: Date): Promise<void> {
+    await database.db
+      .insert(actionLog)
+      .values({ actorId: OFFICER_ID, action, targetId, createdAt });
+  }
+
+  async function approve(draftId: number, approvedAt: Date): Promise<void> {
+    await addAction("announcement.approve", String(draftId), approvedAt);
+  }
+
+  async function remainingDrafts(): Promise<string[]> {
     const rows = await database.db
-      .select({ approverId: loggedAnnouncements.approverId })
-      .from(loggedAnnouncements)
-      .orderBy(loggedAnnouncements.approverId);
-    return rows.map((row) => row.approverId);
+      .select({ draftMessageId: draftedAnnouncements.draftMessageId })
+      .from(draftedAnnouncements)
+      .orderBy(draftedAnnouncements.draftMessageId);
+    return rows.map((row) => row.draftMessageId);
+  }
+
+  async function remainingActionTargets(): Promise<string[]> {
+    const rows = await database.db
+      .select({ targetId: actionLog.targetId })
+      .from(actionLog)
+      .orderBy(actionLog.targetId);
+    return rows.map((row) => row.targetId);
   }
 
   beforeAll(async () => {
@@ -99,41 +117,65 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
 
   beforeEach(async () => {
     posted = [];
-    await database.db.delete(loggedAnnouncements);
+    await database.db.delete(actionLog);
     await database.db.delete(draftedAnnouncements);
     await database.db.delete(scheduledJobs);
   });
 
-  test("deletes announcement approvals a year old or older and keeps newer ones", async () => {
-    await addApproval("older-than-a-year", new Date(ONE_YEAR_AGO.getTime() - DAY));
-    await addApproval("exactly-a-year", ONE_YEAR_AGO);
-    await addApproval("just-under-a-year", new Date(ONE_YEAR_AGO.getTime() + 1));
-    await addApproval("yesterday", new Date(NOW.getTime() - DAY));
+  test("deletes drafts published a year ago or more and keeps the rest", async () => {
+    await approve(await addDraft("published-a-year-ago", "published"), ONE_YEAR_AGO);
+    await approve(await addDraft("published-364-days-ago", "published"), DAYS_364_AGO);
+    const reapproved = await addDraft("re-approved-recently", "published");
+    await approve(reapproved, new Date(ONE_YEAR_AGO.getTime() - DAY));
+    await approve(reapproved, new Date(NOW.getTime() - DAY));
+    await addDraft("never-published", "pending");
 
     const deleted = await deleteExpiredData(database.db, NOW);
 
-    expect(deleted).toEqual({ announcementApprovals: 2 });
-    expect(await remainingApprovers()).toEqual(["just-under-a-year", "yesterday"]);
+    expect(deleted.publishedDrafts).toBe(1);
+    expect(await remainingDrafts()).toEqual([
+      "draft-never-published",
+      "draft-published-364-days-ago",
+      "draft-re-approved-recently",
+    ]);
+  });
+
+  test("deletes action log entries a year old or older and keeps newer ones", async () => {
+    await addAction("points.award", "1-year-and-a-day", new Date(ONE_YEAR_AGO.getTime() - DAY));
+    await addAction("points.award", "exactly-a-year", ONE_YEAR_AGO);
+    await addAction("points.award", "364-days", DAYS_364_AGO);
+    await addAction("points.award", "yesterday", new Date(NOW.getTime() - DAY));
+
+    const deleted = await deleteExpiredData(database.db, NOW);
+
+    expect(deleted).toEqual({ publishedDrafts: 0, actionLogEntries: 2 });
+    expect(await remainingActionTargets()).toEqual(["364-days", "yesterday"]);
   });
 
   test("one year before February 29 is February 28", async () => {
-    await addApproval("feb-28-at-cutoff", new Date("2027-02-28T10:00:00.000Z"));
-    await addApproval("feb-28-after-cutoff", new Date("2027-02-28T10:00:00.001Z"));
+    await addAction("points.award", "feb-28-at-cutoff", new Date("2027-02-28T10:00:00.000Z"));
+    await addAction("points.award", "feb-28-after-cutoff", new Date("2027-02-28T10:00:00.001Z"));
 
     const deleted = await deleteExpiredData(database.db, new Date("2028-02-29T10:00:00.000Z"));
 
-    expect(deleted).toEqual({ announcementApprovals: 1 });
-    expect(await remainingApprovers()).toEqual(["feb-28-after-cutoff"]);
+    expect(deleted).toEqual({ publishedDrafts: 0, actionLogEntries: 1 });
+    expect(await remainingActionTargets()).toEqual(["feb-28-after-cutoff"]);
   });
 
   test("a cleanup run posts only the counts to the action log", async () => {
-    await addApproval("older-than-a-year", new Date(ONE_YEAR_AGO.getTime() - DAY));
+    await approve(await addDraft("published-a-year-ago", "published"), ONE_YEAR_AGO);
 
     await runCleanup(NOW);
 
-    expect(await remainingApprovers()).toEqual([]);
+    expect(await remainingDrafts()).toEqual([]);
+    expect(await remainingActionTargets()).toEqual([]);
     expect(posted).toEqual([
-      "Data cleanup: deleted 1 announcement approval record older than 1 year.",
+      {
+        content:
+          "Data cleanup: deleted 1 published announcement draft and 1 action log entry " +
+          "older than 1 year.",
+        allowedMentions: { parse: [] },
+      },
     ]);
   });
 
@@ -141,7 +183,12 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
     await runCleanup(NOW);
 
     expect(posted).toEqual([
-      "Data cleanup: deleted 0 announcement approval records older than 1 year.",
+      {
+        content:
+          "Data cleanup: deleted 0 published announcement drafts and 0 action log entries " +
+          "older than 1 year.",
+        allowedMentions: { parse: [] },
+      },
     ]);
   });
 

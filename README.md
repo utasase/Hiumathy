@@ -42,8 +42,9 @@ These are the limits for member data the bot stores:
 - **Points history**: the current school year plus 1 past year.
 - **Attendance records**: 1 year.
 - **Action log**: 1 year.
+- **Published announcement drafts**: 1 year after they were last published.
 
-Today the bot deletes only one thing: every day at 4:00 AM (Chicago time) it deletes announcement approval records (who approved which announcement) once they are 1 year old, then posts how many it deleted to the officers' action-log channel. It does not delete messages in that Discord channel. Announcement drafts are not deleted yet. The other limits start applying when the features that store that data are added.
+Every day at 4:00 AM (Chicago time) the bot deletes action log entries once they are 1 year old, and published announcement drafts 1 year after their latest approval. It then posts how many it deleted to the officers' action-log channel. It does not delete messages in that Discord channel, and it keeps drafts that were never published. The other limits start applying when the features that store that data are added.
 
 ## Layout
 
