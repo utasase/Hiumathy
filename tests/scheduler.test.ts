@@ -380,7 +380,9 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       key: "bulletin:1",
     });
 
-    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 2), logger, 50);
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 2), logger, {
+      timeLimitMs: 50,
+    });
 
     expect(stuckSignal?.aborted).toBe(true);
     expect(received.map((job) => job.kind)).toEqual(["bulletin"]);
@@ -403,7 +405,9 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
     ]);
     await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM, key: "standings:1" });
 
-    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger, 50);
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger, {
+      timeLimitMs: 50,
+    });
 
     expect((await storedJobs()).map((job) => job.status)).toEqual(["failed"]);
     expect(logs.some((line) => line.includes("Scheduled job timed out"))).toBe(true);

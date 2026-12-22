@@ -213,49 +213,44 @@ async function markMissedJobs(db: Database, now: Date, logger: Logger): Promise<
   }
 }
 
+export interface RunOptions {
+  readonly timeLimitMs?: number;
+  // Aborts when the bot is shutting down.
+  readonly stopping?: AbortSignal;
+}
+
 async function runJob(
   db: Database,
   handlers: HandlersByKind,
   job: StoredJob,
   now: Date,
   logger: Logger,
-  timeLimitMs: number,
-  stopping: AbortSignal | undefined,
+  { timeLimitMs = JOB_TIME_LIMIT_MS, stopping }: RunOptions,
 ): Promise<void> {
   let status: "done" | "failed" = "failed";
   const handler = handlers.get(job.kind);
   if (!handler) {
     logger.error("No handler for scheduled job", jobMeta(job));
   } else {
-    const controller = new AbortController();
+    const outOfTime = AbortSignal.timeout(timeLimitMs);
     // On shutdown, only ask the job to stop: one that finishes anyway is still done.
-    const askToStop = () => controller.abort();
-    stopping?.addEventListener("abort", askToStop, { once: true });
-    let timedOut = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const outOfTime = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-        reject(controller.signal.reason);
-      }, timeLimitMs);
+    const signal = stopping ? AbortSignal.any([outOfTime, stopping]) : outOfTime;
+    const timedOut = new Promise<never>((_resolve, reject) => {
+      outOfTime.addEventListener("abort", () => reject(outOfTime.reason), { once: true });
     });
     try {
       await Promise.race([
-        handler({ kind: job.kind, runAt: job.runAt, details: job.details }, controller.signal),
-        outOfTime,
+        handler({ kind: job.kind, runAt: job.runAt, details: job.details }, signal),
+        timedOut,
       ]);
       // A handler can finish the moment its time runs out; it still ran out of time.
-      status = timedOut ? "failed" : "done";
+      status = outOfTime.aborted ? "failed" : "done";
     } catch (err) {
-      if (!timedOut) {
+      if (!outOfTime.aborted) {
         logger.error("Scheduled job failed", { ...jobMeta(job), error: errorType(err) });
       }
-    } finally {
-      clearTimeout(timer);
-      stopping?.removeEventListener("abort", askToStop);
     }
-    if (timedOut) {
+    if (outOfTime.aborted) {
       logger.error("Scheduled job timed out", { ...jobMeta(job), timeLimitMs });
     }
   }
@@ -268,17 +263,16 @@ export async function runDueJobs(
   handlers: HandlersByKind,
   now: Date,
   logger: Logger,
-  timeLimitMs: number = JOB_TIME_LIMIT_MS,
-  stopping?: AbortSignal,
+  options: RunOptions = {},
 ): Promise<void> {
   await markMissedJobs(db, now, logger);
 
-  while (!stopping?.aborted) {
+  while (!options.stopping?.aborted) {
     const job = await claimNextDueJob(db, now);
     if (!job) {
       return;
     }
-    await runJob(db, handlers, job, now, logger, timeLimitMs, stopping);
+    await runJob(db, handlers, job, now, logger, options);
   }
 }
 
@@ -302,7 +296,7 @@ export async function startScheduler(
     if (inFlight) {
       return;
     }
-    inFlight = runDueJobs(db, handlers, new Date(), logger, JOB_TIME_LIMIT_MS, stopping.signal)
+    inFlight = runDueJobs(db, handlers, new Date(), logger, { stopping: stopping.signal })
       .catch((err: unknown) => {
         logger.error("Scheduler run failed", { error: errorType(err) });
       })
