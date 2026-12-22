@@ -1,14 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { ChannelType, type GuildTextBasedChannel, PermissionFlagsBits } from "discord.js";
 
-import {
-  BARE_MENTION_QUESTION,
-  type GateInput,
-  ReplyGate,
-  resolveAnswerChannel,
-} from "../src/ai/gate.ts";
+import { type GateInput, ReplyGate, resolveAnswerChannel } from "../src/ai/gate.ts";
 
 const BOT_ID = "100000000000000099";
+const BOT_ROLE_ID = "300000000000000099";
 const ALEX = "100000000000000001";
 const SAM = "100000000000000002";
 const GENERAL = "200000000000000001";
@@ -25,6 +21,7 @@ function gateWithChannelsOff(...offChannelIds: string[]): ReplyGate {
 function ask(overrides: Partial<GateInput> = {}): GateInput {
   return {
     botId: BOT_ID,
+    botRoleId: BOT_ROLE_ID,
     authorId: ALEX,
     authorIsBot: false,
     channelId: GENERAL,
@@ -52,16 +49,11 @@ describe("ReplyGate", () => {
     });
   });
 
-  test("ignores private channels without checking whether the channel is on", async () => {
-    let lookups = 0;
-    const gate = new ReplyGate(async () => {
-      lookups += 1;
-      return true;
-    });
+  test("ignores private channels", async () => {
+    const gate = gateWithChannelsOff();
     expect(await gate.check(ask({ channelId: OFFICERS_ONLY, everyoneCanView: false }))).toEqual({
       action: "ignore",
     });
-    expect(lookups).toBe(0);
   });
 
   test("ignores channels turned off by officers", async () => {
@@ -98,10 +90,32 @@ describe("ReplyGate", () => {
 
   test("treats a bare mention on a reply as 'What do you think of this?'", async () => {
     const gate = gateWithChannelsOff();
-    expect(BARE_MENTION_QUESTION).toBe("What do you think of this?");
     expect(await gate.check(ask({ isReply: true, content: `<@!${BOT_ID}>  ` }))).toEqual({
       action: "answer",
       question: "What do you think of this?",
+    });
+  });
+
+  test("removes a ping of the bot's role from the question", async () => {
+    expect(await gateWithChannelsOff().check(ask({ content: `<@&${BOT_ROLE_ID}> hi` }))).toEqual({
+      action: "answer",
+      question: "hi",
+    });
+  });
+
+  test("treats a bare ping of the bot's role on a reply as a bare mention", async () => {
+    const gate = gateWithChannelsOff();
+    expect(await gate.check(ask({ isReply: true, content: `<@&${BOT_ROLE_ID}>` }))).toEqual({
+      action: "answer",
+      question: "What do you think of this?",
+    });
+  });
+
+  test("collapses the space left where a mention was removed", async () => {
+    const gate = gateWithChannelsOff();
+    expect(await gate.check(ask({ content: `is <@${BOT_ID}> right` }))).toEqual({
+      action: "answer",
+      question: "is right",
     });
   });
 

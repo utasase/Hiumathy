@@ -1,8 +1,8 @@
 import { ChannelType, type GuildTextBasedChannel, PermissionFlagsBits } from "discord.js";
 
-export const USER_COOLDOWN_MS = 20_000;
-export const CHANNEL_COOLDOWN_MS = 5_000;
-export const BARE_MENTION_QUESTION = "What do you think of this?";
+const USER_COOLDOWN_MS = 20_000;
+const CHANNEL_COOLDOWN_MS = 5_000;
+const BARE_MENTION_QUESTION = "What do you think of this?";
 
 export interface AnswerChannel {
   readonly channelId: string;
@@ -11,6 +11,7 @@ export interface AnswerChannel {
 
 export interface GateInput extends AnswerChannel {
   readonly botId: string;
+  readonly botRoleId: string | undefined;
   readonly authorId: string;
   readonly authorIsBot: boolean;
   readonly isReply: boolean;
@@ -38,8 +39,11 @@ export function resolveAnswerChannel(channel: GuildTextBasedChannel): AnswerChan
   return { channelId: target.id, everyoneCanView };
 }
 
-function stripBotMention(content: string, botId: string): string {
-  return content.replaceAll(`<@${botId}>`, "").replaceAll(`<@!${botId}>`, "").trim();
+// People often ping the bot's managed role instead of the bot itself.
+function stripBotMentions(content: string, botId: string, botRoleId: string | undefined): string {
+  const tags = [`<@${botId}>`, `<@!${botId}>`, ...(botRoleId ? [`<@&${botRoleId}>`] : [])];
+  const stripped = tags.reduce((text, tag) => text.replaceAll(tag, " "), content);
+  return stripped.replace(/\s+/g, " ").trim();
 }
 
 // Cooldowns are kept in memory: they last seconds, so losing them on restart is harmless.
@@ -49,6 +53,8 @@ export class ReplyGate {
 
   constructor(private readonly isChannelOn: IsChannelOn) {}
 
+  // Assumes the caller already confirmed the bot was mentioned (#2). An "answer" reserves both
+  // cooldown slots, so call this once per message.
   async check(input: GateInput): Promise<GateDecision> {
     if (input.authorIsBot || !input.everyoneCanView) {
       return IGNORE;
@@ -57,7 +63,7 @@ export class ReplyGate {
       return IGNORE;
     }
 
-    const question = stripBotMention(input.content, input.botId);
+    const question = stripBotMentions(input.content, input.botId, input.botRoleId);
     if (question === "" && !input.isReply) {
       return IGNORE;
     }
