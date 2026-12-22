@@ -3,11 +3,16 @@ import { EventEmitter } from "node:events";
 import { Events } from "discord.js";
 import { drizzle } from "drizzle-orm/bun-sql";
 
-import { type DiscordClientLike, registerEnabledModules, startBot } from "../src/core/bot.ts";
+import {
+  type DiscordClientLike,
+  registerEnabledModules,
+  type StartBotOptions,
+  startBot,
+} from "../src/core/bot.ts";
 import { loadConfig } from "../src/core/config.ts";
 import type { Database, DatabaseHandle } from "../src/core/db.ts";
 import type { BotModule } from "../src/core/module.ts";
-import type { JobHandler, startScheduler } from "../src/core/scheduler.ts";
+import type { JobHandler } from "../src/core/scheduler.ts";
 import * as schema from "../src/core/schema.ts";
 
 class FakeDiscordClient extends EventEmitter implements DiscordClientLike {
@@ -46,6 +51,7 @@ class FakeDatabase implements DatabaseHandle {
 // Stands in for the real scheduler, which needs Postgres; tests/scheduler.test.ts covers that one.
 class FakeScheduler {
   readonly starts: { db: Database; kinds: string[] }[] = [];
+  readonly actionLogs: { client: FakeDiscordClient; channelId: string }[] = [];
   private readonly events: string[];
   private readonly failStartWith?: Error;
   private readonly startedWhen?: Promise<void>;
@@ -58,8 +64,14 @@ class FakeScheduler {
     this.startedWhen = options.startedWhen;
   }
 
-  readonly start: typeof startScheduler = async (db, handlers) => {
+  readonly start: StartBotOptions<FakeDiscordClient>["startScheduler"] = async (
+    db,
+    handlers,
+    _logger,
+    actionLog,
+  ) => {
     this.starts.push({ db, kinds: [...handlers.keys()] });
+    this.actionLogs.push(actionLog);
     this.events.push("scheduler started");
     await this.startedWhen;
     if (this.failStartWith) {
@@ -407,6 +419,25 @@ describe("startBot", () => {
     client.emit(Events.ClientReady, client);
 
     expect(scheduler.starts).toEqual([{ db: database.db, kinds: ["standings"] }]);
+  });
+
+  test("gives the scheduler the client and the configured action-log channel", async () => {
+    const client = clientThatWaitsForReady();
+    const scheduler = new FakeScheduler();
+
+    await startBot({
+      config: makeConfig("points"),
+      modules: [{ name: "points", register: () => {} }],
+      client,
+      database: new FakeDatabase(),
+      logWriter: () => {},
+      startScheduler: scheduler.start,
+    });
+    client.emit(Events.ClientReady, client);
+
+    expect(scheduler.actionLogs).toHaveLength(1);
+    expect(scheduler.actionLogs[0]?.client).toBe(client);
+    expect(scheduler.actionLogs[0]?.channelId).toBe("100000000000000003");
   });
 
   test("gives the bot's own setup the shared database and starts its jobs", async () => {

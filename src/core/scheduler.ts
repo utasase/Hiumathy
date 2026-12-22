@@ -1,5 +1,7 @@
+import type { Client } from "discord.js";
 import { and, asc, eq, gt, inArray, lte, type SQL, sql } from "drizzle-orm";
 
+import { postAction, recordAction } from "./action_logger.ts";
 import type { Database, Transaction } from "./db.ts";
 import { errorType, type Logger } from "./logger.ts";
 import { type JobDetails, type JobRepeat, scheduledJobs } from "./schema.ts";
@@ -12,6 +14,19 @@ const JOB_TIME_LIMIT_MS = 2 * MINUTE_MS;
 
 const TIME_ZONE = "America/Chicago";
 const REPEAT_DAYS: Readonly<Record<JobRepeat, number>> = { daily: 1, weekly: 7 };
+
+const MISSED_ACTION = "scheduler.missed";
+
+// Discord shows `<t:seconds:f>` as a date and time in each reader's own time zone.
+function discordTimestamp(instant: Date): string {
+  return `<t:${Math.floor(instant.getTime() / 1000)}:f>`;
+}
+
+// Where missed jobs are reported: the action log table, then the officers' channel.
+export interface ActionLogDestination {
+  readonly client: Client;
+  readonly channelId: string;
+}
 
 export interface Job {
   readonly kind: string;
@@ -166,12 +181,14 @@ async function endJobs(
   where: SQL,
   status: "done" | "failed" | "missed",
   now: Date,
+  alsoInTransaction?: (tx: Transaction, ended: StoredJob[]) => Promise<void>,
 ): Promise<StoredJob[]> {
   return db.transaction(async (tx) => {
     const ended = await tx.update(scheduledJobs).set({ status }).where(where).returning();
     for (const job of ended) {
       await scheduleNextRun(tx, job, now);
     }
+    await alsoInTransaction?.(tx, ended);
     return ended;
   });
 }
@@ -206,16 +223,40 @@ function missedCutoff(now: Date): Date {
   return new Date(now.getTime() - MAX_LATENESS_MS);
 }
 
-async function markMissedJobs(db: Database, now: Date, logger: Logger): Promise<void> {
+async function markMissedJobs(
+  db: Database,
+  now: Date,
+  logger: Logger,
+  actionLog: ActionLogDestination,
+): Promise<void> {
   const missed = await endJobs(
     db,
     sql`${eq(scheduledJobs.status, "pending")} AND ${lte(scheduledJobs.runAt, missedCutoff(now))}`,
     "missed",
     now,
+    async (tx, ended) => {
+      for (const job of ended) {
+        // The scheduler starts once Discord is ready. Throwing rolls back, so a later run retries.
+        const botId = actionLog.client.user?.id;
+        if (!botId) {
+          throw new Error("Discord client is not ready");
+        }
+        await recordAction(tx, { actorId: botId, action: MISSED_ACTION, targetId: job.key });
+      }
+    },
   );
   for (const job of missed) {
-    // TODO(#17): post this to the action log once it exists.
     logger.warn("Missed scheduled job", jobMeta(job));
+    // Details are left out: they can hold personal data.
+    const content = `Missed scheduled job \`${job.kind}\` (${job.key}), due ${discordTimestamp(job.runAt)}.`;
+    try {
+      await postAction(actionLog.client, actionLog.channelId, { content });
+    } catch (err) {
+      logger.warn("Could not post a missed job to the action log", {
+        ...jobMeta(job),
+        error: errorType(err),
+      });
+    }
   }
 }
 
@@ -269,9 +310,10 @@ export async function runDueJobs(
   handlers: HandlersByKind,
   now: Date,
   logger: Logger,
+  actionLog: ActionLogDestination,
   options: RunOptions = {},
 ): Promise<void> {
-  await markMissedJobs(db, now, logger);
+  await markMissedJobs(db, now, logger, actionLog);
 
   while (!options.stopping?.aborted) {
     const job = await claimNextDueJob(db, now);
@@ -293,6 +335,7 @@ export async function startScheduler(
   db: Database,
   handlers: HandlersByKind,
   logger: Logger,
+  actionLog: ActionLogDestination,
 ): Promise<SchedulerHandle> {
   await failInterruptedJobs(db, new Date(), logger);
 
@@ -302,7 +345,9 @@ export async function startScheduler(
     if (inFlight) {
       return;
     }
-    inFlight = runDueJobs(db, handlers, new Date(), logger, { stopping: stopping.signal })
+    inFlight = runDueJobs(db, handlers, new Date(), logger, actionLog, {
+      stopping: stopping.signal,
+    })
       .catch((err: unknown) => {
         logger.error("Scheduler run failed", { error: errorType(err) });
       })
