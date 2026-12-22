@@ -7,6 +7,7 @@ import { type DiscordClientLike, registerEnabledModules, startBot } from "../src
 import { loadConfig } from "../src/core/config.ts";
 import type { Database, DatabaseHandle } from "../src/core/db.ts";
 import type { BotModule } from "../src/core/module.ts";
+import type { JobHandler, startScheduler } from "../src/core/scheduler.ts";
 import * as schema from "../src/core/schema.ts";
 
 class FakeDiscordClient extends EventEmitter implements DiscordClientLike {
@@ -40,6 +41,43 @@ class FakeDatabase implements DatabaseHandle {
     this.closeCount += 1;
     this.events.push("database closed");
   }
+}
+
+// Stands in for the real scheduler, which needs Postgres; tests/scheduler.test.ts covers that one.
+class FakeScheduler {
+  readonly starts: { db: Database; kinds: string[] }[] = [];
+  private readonly events: string[];
+  private readonly failStartWith?: Error;
+  private readonly startedWhen?: Promise<void>;
+
+  constructor(
+    options: { events?: string[]; failStartWith?: Error; startedWhen?: Promise<void> } = {},
+  ) {
+    this.events = options.events ?? [];
+    this.failStartWith = options.failStartWith;
+    this.startedWhen = options.startedWhen;
+  }
+
+  readonly start: typeof startScheduler = async (db, handlers) => {
+    this.starts.push({ db, kinds: [...handlers.keys()] });
+    this.events.push("scheduler started");
+    await this.startedWhen;
+    if (this.failStartWith) {
+      throw this.failStartWith;
+    }
+    return { stop: async () => void this.events.push("scheduler stopped") };
+  };
+}
+
+// Lets the fake shutdown, which only awaits already-settled promises, finish.
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+// Logs in without Discord saying it's ready; the test emits ClientReady itself.
+function clientThatWaitsForReady(events: string[] = []): FakeDiscordClient {
+  const client = new FakeDiscordClient();
+  client.login = async () => "";
+  client.destroy = async () => void events.push("client destroyed");
+  return client;
 }
 
 function makeConfig(enabledModules: string) {
@@ -83,7 +121,7 @@ describe("registerEnabledModules", () => {
       },
     ];
 
-    const loaded = await registerEnabledModules({
+    const { loadedModules } = await registerEnabledModules({
       config: makeConfig("points,ai"),
       modules,
       client,
@@ -91,7 +129,7 @@ describe("registerEnabledModules", () => {
       logWriter: () => {},
     });
 
-    expect(loaded).toEqual(["points", "ai"]);
+    expect(loadedModules).toEqual(["points", "ai"]);
     expect(registered).toEqual(["points", "ai"]);
   });
 
@@ -119,6 +157,53 @@ describe("registerEnabledModules", () => {
       }),
     ).rejects.toThrow('Enabled module "points" is not provided');
   });
+
+  test("collects every module's job handlers by kind", async () => {
+    const postStandings: JobHandler = async () => {};
+    const draftBulletin: JobHandler = async () => {};
+
+    const { jobHandlers } = await registerEnabledModules({
+      config: makeConfig("points,announcements"),
+      modules: [
+        {
+          name: "points",
+          register: () => ({ jobs: { standings: postStandings } }),
+        },
+        {
+          name: "announcements",
+          register: () => ({ jobs: { bulletin: draftBulletin } }),
+        },
+      ],
+      client: new FakeDiscordClient(),
+      database: new FakeDatabase(),
+      logWriter: () => {},
+    });
+
+    expect([...jobHandlers.keys()]).toEqual(["standings", "bulletin"]);
+    expect(jobHandlers.get("standings")).toBe(postStandings);
+    expect(jobHandlers.get("bulletin")).toBe(draftBulletin);
+  });
+
+  test("rejects two handlers for the same job kind", async () => {
+    await expect(
+      registerEnabledModules({
+        config: makeConfig("points,announcements"),
+        modules: [
+          {
+            name: "points",
+            register: () => ({ jobs: { standings: async () => {} } }),
+          },
+          {
+            name: "announcements",
+            register: () => ({ jobs: { standings: async () => {} } }),
+          },
+        ],
+        client: new FakeDiscordClient(),
+        database: new FakeDatabase(),
+        logWriter: () => {},
+      }),
+    ).rejects.toThrow('Two handlers for job kind "standings"');
+  });
 });
 
 describe("startBot", () => {
@@ -132,6 +217,7 @@ describe("startBot", () => {
       client,
       database: new FakeDatabase(),
       logWriter: (_level, line) => logs.push(line),
+      startScheduler: new FakeScheduler().start,
     });
 
     expect(handle.loadedModules).toEqual(["ai"]);
@@ -156,6 +242,7 @@ describe("startBot", () => {
       client,
       database: new FakeDatabase(),
       logWriter: () => {},
+      startScheduler: new FakeScheduler().start,
       signals,
     });
 
@@ -182,6 +269,7 @@ describe("startBot", () => {
         client,
         database: new FakeDatabase(),
         logWriter: () => {},
+        startScheduler: new FakeScheduler().start,
         signals,
       }),
     ).rejects.toThrow("invalid token");
@@ -204,6 +292,7 @@ describe("startBot", () => {
       client: new FakeDiscordClient(),
       database,
       logWriter: () => {},
+      startScheduler: new FakeScheduler().start,
     });
 
     expect(received).toEqual([database.db, database.db]);
@@ -221,6 +310,7 @@ describe("startBot", () => {
       client,
       database,
       logWriter: () => {},
+      startScheduler: new FakeScheduler().start,
     });
     await handle.stop();
     await handle.stop();
@@ -240,6 +330,7 @@ describe("startBot", () => {
         client,
         database,
         logWriter: () => {},
+        startScheduler: new FakeScheduler().start,
       }),
     ).rejects.toThrow("invalid token");
 
@@ -265,6 +356,7 @@ describe("startBot", () => {
         client,
         database,
         logWriter: () => {},
+        startScheduler: new FakeScheduler().start,
         signals,
       }),
     ).rejects.toThrow("ai failed to start");
@@ -273,5 +365,164 @@ describe("startBot", () => {
     expect(client.destroyCount).toBe(1);
     expect(client.loginToken).toBeUndefined();
     expect(signals.listenerCount("SIGINT")).toBe(0);
+  });
+  test("starts the scheduler with every job handler once Discord is ready", async () => {
+    const client = clientThatWaitsForReady();
+    const database = new FakeDatabase();
+    const scheduler = new FakeScheduler();
+
+    await startBot({
+      config: makeConfig("points"),
+      modules: [
+        {
+          name: "points",
+          register: () => ({ jobs: { standings: async () => {} } }),
+        },
+      ],
+      client,
+      database,
+      logWriter: () => {},
+      startScheduler: scheduler.start,
+    });
+    expect(scheduler.starts).toHaveLength(0);
+
+    client.emit(Events.ClientReady, client);
+
+    expect(scheduler.starts).toEqual([{ db: database.db, kinds: ["standings"] }]);
+  });
+
+  test("stops the scheduler before the Discord client and the database", async () => {
+    const events: string[] = [];
+    const client = new FakeDiscordClient();
+    client.destroy = async () => void events.push("client destroyed");
+
+    const handle = await startBot({
+      config: makeConfig("ai"),
+      modules: [{ name: "ai", register: () => {} }],
+      client,
+      database: new FakeDatabase(events),
+      logWriter: () => {},
+      startScheduler: new FakeScheduler({ events }).start,
+    });
+    await handle.stop();
+
+    expect(events).toEqual([
+      "scheduler started",
+      "scheduler stopped",
+      "client destroyed",
+      "database closed",
+    ]);
+  });
+
+  test("waits for a scheduler that is still starting before closing the database", async () => {
+    const events: string[] = [];
+    const client = clientThatWaitsForReady(events);
+    let finishStarting = () => {};
+    const startedWhen = new Promise<void>((resolve) => {
+      finishStarting = resolve;
+    });
+
+    const handle = await startBot({
+      config: makeConfig("ai"),
+      modules: [{ name: "ai", register: () => {} }],
+      client,
+      database: new FakeDatabase(events),
+      logWriter: () => {},
+      startScheduler: new FakeScheduler({ events, startedWhen }).start,
+    });
+    client.emit(Events.ClientReady, client);
+    const stopped = handle.stop();
+    finishStarting();
+    await stopped;
+
+    expect(events).toEqual([
+      "scheduler started",
+      "scheduler stopped",
+      "client destroyed",
+      "database closed",
+    ]);
+  });
+
+  test("does not start the scheduler if Discord becomes ready after shutdown began", async () => {
+    const events: string[] = [];
+    const client = clientThatWaitsForReady(events);
+    const scheduler = new FakeScheduler({ events });
+
+    const handle = await startBot({
+      config: makeConfig("ai"),
+      modules: [{ name: "ai", register: () => {} }],
+      client,
+      database: new FakeDatabase(events),
+      logWriter: () => {},
+      startScheduler: scheduler.start,
+    });
+    const stopped = handle.stop();
+    client.emit(Events.ClientReady, client);
+    await stopped;
+
+    expect(scheduler.starts).toEqual([]);
+    expect(events).toEqual(["client destroyed", "database closed"]);
+  });
+
+  test("shuts the bot down and exits with an error if the scheduler fails to start", async () => {
+    const events: string[] = [];
+    const logs: string[] = [];
+    const client = clientThatWaitsForReady(events);
+
+    await startBot({
+      config: makeConfig("ai"),
+      modules: [{ name: "ai", register: () => {} }],
+      client,
+      database: new FakeDatabase(events),
+      logWriter: (_level, line) => logs.push(line),
+      startScheduler: new FakeScheduler({ failStartWith: new TypeError("connection refused") })
+        .start,
+    });
+    const exitCodeBefore = process.exitCode;
+    try {
+      client.emit(Events.ClientReady, client);
+      await settle();
+
+      expect(process.exitCode).toBe(1);
+    } finally {
+      // Bun ignores `undefined` here, so reset to 0 or the whole test run exits 1.
+      process.exitCode = exitCodeBefore ?? 0;
+    }
+    expect(events).toEqual(["client destroyed", "database closed"]);
+    expect(logs.some((line) => line.includes('"reason":"scheduler-failed"'))).toBe(true);
+    const failure = logs.find((line) => line.includes("Scheduler failed to start"));
+    expect(failure).toContain('"error":"TypeError"');
+    expect(failure).not.toContain("connection refused");
+  });
+
+  test("logs a shutdown that fails after the scheduler failed to start", async () => {
+    const logs: string[] = [];
+    const client = clientThatWaitsForReady();
+    const database = new FakeDatabase();
+    database.close = async () => {
+      throw new RangeError("pool already closed for student@mavs.uta.edu");
+    };
+
+    await startBot({
+      config: makeConfig("ai"),
+      modules: [{ name: "ai", register: () => {} }],
+      client,
+      database,
+      logWriter: (_level, line) => logs.push(line),
+      startScheduler: new FakeScheduler({ failStartWith: new TypeError("connection refused") })
+        .start,
+    });
+    const exitCodeBefore = process.exitCode;
+    try {
+      client.emit(Events.ClientReady, client);
+      await settle();
+    } finally {
+      // Bun ignores `undefined` here, so reset to 0 or the whole test run exits 1.
+      process.exitCode = exitCodeBefore ?? 0;
+    }
+
+    const failure = logs.find((line) => line.includes("Bot shutdown failed"));
+    expect(failure).toContain('"error":"RangeError"');
+    expect(failure).not.toContain("student@mavs.uta.edu");
   });
 });

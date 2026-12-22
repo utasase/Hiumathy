@@ -4,6 +4,7 @@ import { ConfigError, loadConfig } from "./core/config.ts";
 import { openDatabase } from "./core/db.ts";
 import { createLogger } from "./core/logger.ts";
 import type { BotModule } from "./core/module.ts";
+import { startScheduler } from "./core/scheduler.ts";
 
 import { aiModule } from "./ai/index.ts";
 import { announcementsModule } from "./announcements/index.ts";
@@ -30,6 +31,7 @@ async function main(): Promise<void> {
     client,
     database,
     signals: process,
+    startScheduler,
   });
 }
 
