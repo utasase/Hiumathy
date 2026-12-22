@@ -3,6 +3,9 @@ import type { Client, MessageCreateOptions } from "discord.js";
 import type { Database, Transaction } from "./db.ts";
 import { actionLog } from "./schema.ts";
 
+// Shared by announcements, which writes it, and the data cleanup, which reads it.
+export const ANNOUNCEMENT_APPROVE_ACTION = "announcement.approve";
+
 export interface ActionLogEntry {
   // Who acted: an officer, or the bot's own user ID for scheduled jobs.
   readonly actorId: string;

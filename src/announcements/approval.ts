@@ -14,7 +14,7 @@ import {
 } from "discord.js";
 import { and, desc, eq } from "drizzle-orm";
 
-import { postAction, recordAction } from "../core/action_logger.ts";
+import { ANNOUNCEMENT_APPROVE_ACTION, postAction, recordAction } from "../core/action_logger.ts";
 import type { Database } from "../core/db.ts";
 import type { Logger } from "../core/logger.ts";
 import { isCredited, isOfficer } from "../core/permissions.ts";
@@ -30,8 +30,6 @@ export const CONFIRM_BUTTON_PREFIX = "announcement:confirm:";
 export const CANCEL_BUTTON_PREFIX = "announcement:cancel:";
 
 const DISCORD_ID_PATTERN = /^\d{17,20}$/;
-
-const APPROVE_ACTION = "announcement.approve";
 
 const PUBLISHED_TITLE = "✅ Announcement Published";
 const draftFooter = (draftId: string): string => `Draft ID: ${draftId}`;
@@ -140,7 +138,12 @@ async function lastApproverId(db: Database, draftRowId: number): Promise<string 
   const [entry] = await db
     .select({ actorId: actionLog.actorId })
     .from(actionLog)
-    .where(and(eq(actionLog.action, APPROVE_ACTION), eq(actionLog.targetId, String(draftRowId))))
+    .where(
+      and(
+        eq(actionLog.action, ANNOUNCEMENT_APPROVE_ACTION),
+        eq(actionLog.targetId, String(draftRowId)),
+      ),
+    )
     .orderBy(desc(actionLog.id))
     .limit(1);
   return entry?.actorId;
@@ -527,7 +530,7 @@ export async function handleConfirmAnnouncement(
         .where(byDraft(draftMessageId));
       await recordAction(tx, {
         actorId: interaction.user.id,
-        action: APPROVE_ACTION,
+        action: ANNOUNCEMENT_APPROVE_ACTION,
         targetId: String(draft.id),
       });
     });
