@@ -3,7 +3,7 @@
 
 import { and, eq, gt, inArray, lte, max, notInArray, sql } from "drizzle-orm";
 
-import { postAction } from "./action_logger.ts";
+import { ANNOUNCEMENT_APPROVE_ACTION, postAction } from "./action_logger.ts";
 import type { Database } from "./db.ts";
 import type { BotContext, ModuleSetup } from "./module.ts";
 import { nextChicagoTime, schedule } from "./scheduler.ts";
@@ -11,8 +11,6 @@ import { actionLog, draftedAnnouncements } from "./schema.ts";
 
 export const DATA_CLEANUP_JOB = "data-cleanup";
 const CLEANUP_HOUR = 4;
-// Written by the announcements module each time a draft is published; core can't import it.
-const ANNOUNCEMENT_APPROVE = "announcement.approve";
 
 export interface DeletedCounts {
   readonly publishedDrafts: number;
@@ -40,7 +38,7 @@ export async function deleteExpiredData(db: Database, now: Date): Promise<Delete
     const publishedBeforeCutoff = tx
       .select({ draftId: actionLog.targetId })
       .from(actionLog)
-      .where(eq(actionLog.action, ANNOUNCEMENT_APPROVE))
+      .where(eq(actionLog.action, ANNOUNCEMENT_APPROVE_ACTION))
       .groupBy(actionLog.targetId)
       .having(lte(max(actionLog.createdAt), cutoff));
     // Both draft deletes come before the action log delete, which removes the approvals they
@@ -59,7 +57,12 @@ export async function deleteExpiredData(db: Database, now: Date): Promise<Delete
     const approvedSinceMonthCutoff = tx
       .select({ draftId: actionLog.targetId })
       .from(actionLog)
-      .where(and(eq(actionLog.action, ANNOUNCEMENT_APPROVE), gt(actionLog.createdAt, monthCutoff)));
+      .where(
+        and(
+          eq(actionLog.action, ANNOUNCEMENT_APPROVE_ACTION),
+          gt(actionLog.createdAt, monthCutoff),
+        ),
+      );
     const unpublished = await tx
       .delete(draftedAnnouncements)
       .where(
