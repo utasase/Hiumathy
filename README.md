@@ -36,14 +36,14 @@ Database tests run against real Postgres when `TEST_DATABASE_URL` is set (see `.
 
 ## Data retention
 
-Every day at 4:00 AM (Chicago time) the bot deletes member data past these limits and posts how many records it deleted to the officers' action log:
+These are the limits for member data the bot stores:
 
 - **Registry link** (Discord account to member): kept while the person is a member, deleted 1 year after their membership lapses.
 - **Points history**: the current school year plus 1 past year.
 - **Attendance records**: 1 year.
-- **Action log**, including announcement approvals: 1 year.
+- **Action log**: 1 year.
 
-Today the bot stores only announcement approvals from this list. Each other limit starts applying when the feature that stores that data is added.
+Today the bot deletes only one thing: every day at 4:00 AM (Chicago time) it deletes announcement approval records (who approved which announcement) once they are 1 year old, then posts how many it deleted to the officers' action-log channel. It does not delete messages in that Discord channel. Announcement drafts are not deleted yet. The other limits start applying when the features that store that data are added.
 
 ## Layout
 
