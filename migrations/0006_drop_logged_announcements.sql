@@ -1,1 +1,0 @@
-DROP TABLE "logged_announcements" CASCADE;

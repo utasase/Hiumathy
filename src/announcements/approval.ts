@@ -12,13 +12,13 @@ import {
   MessageFlags,
   type Role,
 } from "discord.js";
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 
-import { logAction } from "../core/action_logger.ts";
+import { postAction, recordAction } from "../core/action_logger.ts";
 import type { Database } from "../core/db.ts";
 import type { Logger } from "../core/logger.ts";
 import { isCredited, isOfficer } from "../core/permissions.ts";
-import { draftedAnnouncements } from "../core/schema.ts";
+import { actionLog, draftedAnnouncements } from "../core/schema.ts";
 
 import { SUBMIT_DRAFT_COMMAND_NAME } from "./command.ts";
 
@@ -30,6 +30,8 @@ export const CONFIRM_BUTTON_PREFIX = "announcement:confirm:";
 export const CANCEL_BUTTON_PREFIX = "announcement:cancel:";
 
 const DISCORD_ID_PATTERN = /^\d{17,20}$/;
+
+const APPROVE_ACTION = "announcement.approve";
 
 const PUBLISHED_TITLE = "✅ Announcement Published";
 const draftFooter = (draftId: string): string => `Draft ID: ${draftId}`;
@@ -132,6 +134,16 @@ async function authorizeOfficer<N extends keyof IdTuples>(
 function getAnnouncementUrl(embeds: Message["embeds"]): string | undefined {
   const field = embeds.flatMap((e) => e.fields ?? []).find((f) => f.name === "Announcement");
   return field?.value.match(/https:\/\/discord\.com\/channels\/\d+\/\d+\/\d+/)?.[0];
+}
+
+async function lastApproverId(db: Database, draftRowId: number): Promise<string | undefined> {
+  const [entry] = await db
+    .select({ actorId: actionLog.actorId })
+    .from(actionLog)
+    .where(and(eq(actionLog.action, APPROVE_ACTION), eq(actionLog.targetId, String(draftRowId))))
+    .orderBy(desc(actionLog.id))
+    .limit(1);
+  return entry?.actorId;
 }
 
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -336,7 +348,7 @@ export async function handleDraftEdited(
 export async function handleApprovalButton(
   interaction: ButtonInteraction,
   officerRoleId: string,
-  db: Database,
+  _db: Database,
 ): Promise<boolean> {
   if (!interaction.customId.startsWith(APPROVAL_BUTTON_PREFIX)) return false;
 
@@ -344,16 +356,6 @@ export async function handleApprovalButton(
   if (!ids) return true;
 
   const [draftMessageId] = ids;
-
-  const [row] = await db.select().from(draftedAnnouncements).where(byDraft(draftMessageId));
-  if (!row) {
-    await replyEphemeral(interaction, { content: MESSAGES.invalidInteraction });
-    return true;
-  }
-  if (isCredited(interaction.user.id, [row.authorId])) {
-    await replyEphemeral(interaction, { content: MESSAGES.ownDraft });
-    return true;
-  }
 
   // Carry this public reply's ID through the ephemeral confirmation steps.
   const botReplyId = interaction.message.id;
@@ -437,7 +439,11 @@ export async function handleConfirmAnnouncement(
   let posted = false;
   try {
     const [current] = await db.select().from(draftedAnnouncements).where(byDraft(draftMessageId));
-    if (current && isCredited(interaction.user.id, [current.authorId])) {
+    if (!current) {
+      await finish(MESSAGES.invalidInteraction);
+      return true;
+    }
+    if (isCredited(interaction.user.id, [current.authorId])) {
       await finish(MESSAGES.ownDraft);
       return true;
     }
@@ -450,7 +456,14 @@ export async function handleConfirmAnnouncement(
       .returning();
 
     if (!draft) {
-      await finish("This draft is already published or being published.");
+      const approverId = await lastApproverId(db, current.id);
+      await interaction.editReply({
+        content: approverId
+          ? `Already handled by <@${approverId}>`
+          : "This draft is already published or being published.",
+        components: [],
+        allowedMentions: { parse: [] },
+      });
       return true;
     }
     claimed = true;
@@ -501,39 +514,36 @@ export async function handleConfirmAnnouncement(
     }
     posted = true; // From here on, never reset to pending.
 
-    await db
-      .update(draftedAnnouncements)
-      .set({
-        status: "published",
-        announcementMessageId: announcement.id,
-        targetChannelId,
-        botMessageId: botReplyId,
-      })
-      .where(byDraft(draftMessageId));
+    // A published draft always has its approval logged.
+    await db.transaction(async (tx) => {
+      await tx
+        .update(draftedAnnouncements)
+        .set({
+          status: "published",
+          announcementMessageId: announcement.id,
+          targetChannelId,
+          botMessageId: botReplyId,
+        })
+        .where(byDraft(draftMessageId));
+      await recordAction(tx, {
+        actorId: interaction.user.id,
+        action: APPROVE_ACTION,
+        targetId: String(draft.id),
+      });
+    });
 
     // Each follow-up is separate, so one failing doesn't skip the others.
     const followUps = await Promise.allSettled([
-      (async () =>
-        logAction(
-          db,
-          interaction.client,
-          actionLogChannelId,
-          {
-            actorId: interaction.user.id,
-            action: "announcement.approve",
-            targetId: String(draft.id),
-          },
-          {
-            embeds: [
-              buildPublishedLogEmbed({
-                authorId: draft.authorId,
-                approverId: interaction.user.id,
-                targetChannelId,
-                messageUrl: announcement.url,
-              }),
-            ],
-          },
-        ))(),
+      postAction(interaction.client, actionLogChannelId, {
+        embeds: [
+          buildPublishedLogEmbed({
+            authorId: draft.authorId,
+            approverId: interaction.user.id,
+            targetChannelId,
+            messageUrl: announcement.url,
+          }),
+        ],
+      }),
       (async () =>
         botReply.edit({
           content: null,

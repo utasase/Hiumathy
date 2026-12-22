@@ -33,22 +33,8 @@
     {
       "idx": 4,
       "version": "7",
-      "when": 1797956004839,
+      "when": 1797956562310,
       "tag": "0004_action_log",
-      "breakpoints": true
-    },
-    {
-      "idx": 5,
-      "version": "7",
-      "when": 1797956010006,
-      "tag": "0005_copy_logged_announcements",
-      "breakpoints": true
-    },
-    {
-      "idx": 6,
-      "version": "7",
-      "when": 1797956018866,
-      "tag": "0006_drop_logged_announcements",
       "breakpoints": true
     }
   ]

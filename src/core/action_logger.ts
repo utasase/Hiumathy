@@ -1,25 +1,29 @@
 import type { Client, MessageCreateOptions } from "discord.js";
 
-import type { Database } from "./db.ts";
+import type { Database, Transaction } from "./db.ts";
 import { actionLog } from "./schema.ts";
 
-export interface OfficerAction {
+export interface ActionLogEntry {
+  // Who acted: an officer, or the bot's own user ID for scheduled jobs.
   readonly actorId: string;
   // What was done, as `<feature>.<verb>`, e.g. `announcement.approve`.
   readonly action: string;
   readonly targetId: string;
 }
 
-// Saves the action first so it is recorded even if the log channel post fails.
-export async function logAction(
-  db: Database,
+// Pass the transaction that makes the change, so the change and its log entry commit together.
+export async function recordAction(
+  db: Database | Transaction,
+  entry: ActionLogEntry,
+): Promise<void> {
+  await db.insert(actionLog).values(entry);
+}
+
+export async function postAction(
   client: Client,
   actionLogChannelId: string,
-  action: OfficerAction,
   message: MessageCreateOptions,
 ): Promise<void> {
-  await db.insert(actionLog).values(action);
-
   const channel = await client.channels.fetch(actionLogChannelId);
   if (!channel || channel.id !== actionLogChannelId || !channel.isSendable()) {
     throw new Error("Configured action-log channel is unavailable or not text-based");

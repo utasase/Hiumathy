@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
 import { SQL } from "bun";
 import { EventEmitter } from "node:events";
 import type { ButtonInteraction, Client, MessageContextMenuCommandInteraction } from "discord.js";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sql";
 
 import { loadConfig } from "../src/core/config.ts";
@@ -158,7 +158,10 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
     const logChannel = { id: LOG_CHANNEL, isSendable: () => true, send: mock(async () => ({})) };
     const fetchChannel = async (id: string) => (id === LOG_CHANNEL ? logChannel : channel);
 
-    async function confirm(userId = APPROVER) {
+    const sentReplies: { content: string; allowedMentions?: unknown }[] = [];
+
+    function confirmInteraction(userId = APPROVER) {
+      const replied = Promise.withResolvers<string>();
       const interaction = {
         customId: `announcement:confirm:${draftId}:${channelId}:${botReplyId}`,
         guildId: "100000000000000003",
@@ -174,8 +177,16 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
         client: { user: BOT, channels: { fetch: fetchChannel } },
         reply: mock(async () => {}),
         deferUpdate: mock(async () => {}),
-        editReply: mock(async (_options: { content: string }) => {}),
+        editReply: async (options: { content: string; allowedMentions?: unknown }) => {
+          sentReplies.push(options);
+          replied.resolve(options.content);
+        },
       };
+      return { interaction, replied: replied.promise };
+    }
+
+    async function confirm(userId = APPROVER) {
+      const { interaction, replied } = confirmInteraction(userId);
       await handleConfirmAnnouncement(
         interaction as unknown as ButtonInteraction,
         OFFICER_ROLE,
@@ -183,24 +194,7 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
         logger,
         LOG_CHANNEL,
       );
-      return interaction.editReply.mock.calls[0]?.[0].content;
-    }
-
-    async function pressApprove(userId: string) {
-      const interaction = {
-        customId: `announcement:approve:${draftId}`,
-        guildId: "100000000000000003",
-        member: { roles: [OFFICER_ROLE] },
-        user: { id: userId },
-        message: { id: botReplyId, embeds: [] },
-        reply: mock(async (_options: { content: string }) => {}),
-      };
-      await handleApprovalButton(
-        interaction as unknown as ButtonInteraction,
-        OFFICER_ROLE,
-        handle.db,
-      );
-      return interaction.reply.mock.calls[0]?.[0].content;
+      return replied;
     }
 
     const row = async () => {
@@ -225,8 +219,9 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
       channel,
       logChannel,
       announcement,
+      sentReplies,
+      confirmInteraction,
       confirm,
-      pressApprove,
       row,
       logEntries,
     };
@@ -239,15 +234,21 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
 
     expect(channel.send).toHaveBeenCalledTimes(1);
     expect(replies.filter((r) => r?.includes("successfully"))).toHaveLength(1);
-    expect(replies.filter((r) => r?.includes("already published"))).toHaveLength(1);
+    // The loser's reply depends on whether the winner has logged yet.
+    expect(
+      replies.filter(
+        (r) =>
+          r === "This draft is already published or being published." ||
+          r === `Already handled by <@${APPROVER}>`,
+      ),
+    ).toHaveLength(1);
     expect((await row())?.status).toBe("published");
     expect(await logEntries()).toHaveLength(1);
   });
 
   test("the draft's author cannot approve it and nothing changes", async () => {
-    const { channel, confirm, pressApprove, row, logEntries } = await setup();
+    const { channel, confirm, row, logEntries } = await setup();
 
-    expect(await pressApprove(AUTHOR)).toBe("You can't approve a draft you wrote.");
     expect(await confirm(AUTHOR)).toBe("You can't approve a draft you wrote.");
 
     expect(channel.send).not.toHaveBeenCalled();
@@ -255,9 +256,49 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
     expect(await logEntries()).toEqual([]);
   });
 
-  test("another officer can press Approve", async () => {
-    const { pressApprove } = await setup();
-    expect(await pressApprove(APPROVER)).toBe("Select a channel to publish this draft to.");
+  test("confirming a draft that is not in the database is refused", async () => {
+    const { confirmInteraction } = await setup();
+    const { interaction, replied } = confirmInteraction();
+    interaction.customId =
+      "announcement:confirm:100000000000000777:100000000000000011:100000000000000012";
+
+    await handleConfirmAnnouncement(
+      interaction as unknown as ButtonInteraction,
+      OFFICER_ROLE,
+      handle.db,
+      logger,
+      LOG_CHANNEL,
+    );
+
+    expect(await replied).toBe("This announcement action is invalid or has expired.");
+  });
+
+  test("a failed action-log insert also undoes the published status", async () => {
+    const { confirm, row, logEntries } = await setup();
+    const draftRowId = String((await row())?.id);
+    await handle.db.execute(
+      sql.raw(`
+        CREATE FUNCTION fail_action_log() RETURNS trigger AS $$
+        BEGIN
+          IF NEW.target_id = '${draftRowId}' THEN RAISE EXCEPTION 'log insert failed'; END IF;
+          RETURN NEW;
+        END $$ LANGUAGE plpgsql`),
+    );
+    await handle.db.execute(
+      sql.raw(`CREATE TRIGGER fail_action_log BEFORE INSERT ON action_log
+        FOR EACH ROW EXECUTE FUNCTION fail_action_log()`),
+    );
+
+    try {
+      expect(await confirm()).toBe(
+        "Posted, but saving the status failed. Don't retry; check the database.",
+      );
+      expect((await row())?.status).toBe("publishing");
+      expect(await logEntries()).toEqual([]);
+    } finally {
+      await handle.db.execute(sql.raw("DROP TRIGGER fail_action_log ON action_log"));
+      await handle.db.execute(sql.raw("DROP FUNCTION fail_action_log()"));
+    }
   });
 
   test("every approval appears in the action log", async () => {
@@ -293,7 +334,6 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
         ANNOUNCEMENTS_CHANNEL_ID: "100000000000000004",
         ANNOUNCEMENT_SCREENING_CHANNEL_ID: "100000000000000005",
         HOUSE_ROLE_IDS: "pokemon:100000000000000010",
-        HOUSE_LEADER_ROLE_IDS: "pokemon:100000000000000020",
       }),
       db: handle.db,
       logger,
@@ -302,7 +342,8 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
     expect((await row())?.status).toBe("pending");
   });
 
-  test("the registered module refuses a non-officer's Confirm click", async () => {
+  test("the registered module posts approvals to the configured log channel", async () => {
+    const { logChannel, confirmInteraction } = await setup();
     const client = new EventEmitter();
     await announcementsModule.register({
       client: client as unknown as Client,
@@ -317,33 +358,29 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
         ANNOUNCEMENTS_CHANNEL_ID: "100000000000000004",
         ANNOUNCEMENT_SCREENING_CHANNEL_ID: "100000000000000005",
         HOUSE_ROLE_IDS: "pokemon:100000000000000010",
-        HOUSE_LEADER_ROLE_IDS: "pokemon:100000000000000020",
       }),
       db: handle.db,
       logger,
     });
 
-    const reply = Promise.withResolvers<{ content: string }>();
+    const { interaction, replied } = confirmInteraction();
     client.emit("interactionCreate", {
+      ...interaction,
       isMessageContextMenuCommand: () => false,
       isButton: () => true,
-      customId: "announcement:confirm:100000000000000010:100000000000000011:100000000000000012",
-      guildId: "100000000000000003",
-      member: { roles: [MEMBER_ROLE] },
-      reply: async (options: { content: string }) => reply.resolve(options),
     });
 
-    expect((await reply.promise).content).toBe(
-      "You do not have permission to approve announcements.",
-    );
+    expect(await replied).toBe("Announcement successfully published to <#100000000000000011>!");
+    expect(logChannel.send).toHaveBeenCalledTimes(1);
   });
 
   test("a later second approval changes nothing", async () => {
-    const { channel, confirm, row } = await setup();
+    const { channel, confirm, row, sentReplies } = await setup();
     await confirm();
     const before = await row();
 
-    expect(await confirm()).toContain("already published");
+    expect(await confirm("100000000000000041")).toBe(`Already handled by <@${APPROVER}>`);
+    expect(sentReplies.at(-1)?.allowedMentions).toEqual({ parse: [] });
     expect(await row()).toEqual(before);
     expect(channel.send).toHaveBeenCalledTimes(1);
   });

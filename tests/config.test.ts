@@ -82,7 +82,6 @@ describe("loadConfig", () => {
       "ANNOUNCEMENTS_CHANNEL_ID is required",
       "ANNOUNCEMENT_SCREENING_CHANNEL_ID is required",
       "HOUSE_ROLE_IDS is required",
-      "HOUSE_LEADER_ROLE_IDS is required",
     ]);
   });
 
@@ -127,6 +126,13 @@ describe("loadConfig", () => {
       'HOUSE_ROLE_IDS entry "broken-entry" must follow the format name:roleId',
       'HOUSE_LEADER_ROLE_IDS role ID for "kirby" must be a numeric Discord ID (17-20 digits)',
     ]);
+  });
+
+  test("leaves house leader roles empty when HOUSE_LEADER_ROLE_IDS is unset or blank", () => {
+    const unset = loadConfig(makeValidEnv({ HOUSE_LEADER_ROLE_IDS: undefined }));
+    const blank = loadConfig(makeValidEnv({ HOUSE_LEADER_ROLE_IDS: "  " }));
+    expect(unset.roles.houseLeaders).toEqual({});
+    expect(blank.roles.houseLeaders).toEqual({});
   });
 
   test("names HOUSE_LEADER_ROLE_IDS in empty, badly named and duplicate house errors", () => {

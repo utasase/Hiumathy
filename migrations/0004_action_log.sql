@@ -5,3 +5,10 @@ CREATE TABLE "action_log" (
 	"target_id" text NOT NULL,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL
 );
+--> statement-breakpoint
+-- Keep announcement approvals recorded before the shared action log existed.
+INSERT INTO "action_log" ("actor_id", "action", "target_id", "created_at")
+SELECT "approver_id", 'announcement.approve', "draft_id"::text, "created_at"
+FROM "logged_announcements";
+--> statement-breakpoint
+DROP TABLE "logged_announcements";

@@ -190,7 +190,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 
   const rawHouseRoles = readRequired(env, "HOUSE_ROLE_IDS", issues);
   const houseRoles = parseHouseRoleIds(rawHouseRoles, "HOUSE_ROLE_IDS", issues);
-  const rawHouseLeaderRoles = readRequired(env, "HOUSE_LEADER_ROLE_IDS", issues);
+  // Optional until registry (#21) needs house leaders.
+  const rawHouseLeaderRoles = env.HOUSE_LEADER_ROLE_IDS?.trim() ?? "";
   const houseLeaderRoles = parseHouseRoleIds(rawHouseLeaderRoles, "HOUSE_LEADER_ROLE_IDS", issues);
 
   const enabledModules = parseEnabledModules(env.ENABLED_MODULES, issues);
