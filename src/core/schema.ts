@@ -15,6 +15,9 @@ import {
 
 export const jobStatus = pgEnum("job_status", ["pending", "running", "done", "failed", "missed"]);
 
+export const jobRepeat = pgEnum("job_repeat", ["daily", "weekly"]);
+export type JobRepeat = (typeof jobRepeat.enumValues)[number];
+
 export type JobDetails = Record<string, unknown>;
 
 export const scheduledJobs = pgTable(
@@ -24,8 +27,11 @@ export const scheduledJobs = pgTable(
     kind: text("kind").notNull(),
     // Stops the same job being added twice, e.g. `announcement:42` or `standings:2026-10-19`.
     key: text("key").notNull().unique(),
+    // Shared by every run of a repeating job, e.g. `meeting-reminder:group-7`. Null for one-offs.
+    series: text("series"),
     runAt: timestamp("run_at", { withTimezone: true }).notNull(),
     details: jsonb("details").$type<JobDetails>().notNull().default({}),
+    repeat: jobRepeat("repeat"),
     status: jobStatus("status").notNull().default("pending"),
   },
   (table) => [index("scheduled_jobs_status_run_at_idx").on(table.status, table.runAt)],

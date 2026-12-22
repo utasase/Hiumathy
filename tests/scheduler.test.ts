@@ -41,7 +41,9 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       .select({
         kind: scheduledJobs.kind,
         key: scheduledJobs.key,
+        series: scheduledJobs.series,
         runAt: scheduledJobs.runAt,
+        repeat: scheduledJobs.repeat,
         status: scheduledJobs.status,
       })
       .from(scheduledJobs)
@@ -81,7 +83,9 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       {
         kind: "standings",
         key: "standings:2026-10-19",
+        series: null,
         runAt: MONDAY_9AM,
+        repeat: null,
         status: "done",
       },
     ]);
@@ -223,6 +227,114 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
     expect(logs[0]).not.toContain("private-detail");
   });
 
+  test("a repeating job schedules its next run when it finishes", async () => {
+    const handlers = new Map([["standings", recordingHandler([])]]);
+    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM, repeat: "weekly" });
+
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger);
+
+    expect(await storedJobs()).toEqual([
+      {
+        kind: "standings",
+        key: "standings:2026-10-19",
+        series: "standings",
+        runAt: MONDAY_9AM,
+        repeat: "weekly",
+        status: "done",
+      },
+      {
+        kind: "standings",
+        key: "standings:2026-10-26",
+        series: "standings",
+        runAt: new Date("2026-10-26T14:00:00.000Z"),
+        repeat: "weekly",
+        status: "pending",
+      },
+    ]);
+  });
+
+  test("repeating jobs of one kind in different series are kept apart, and each repeats", async () => {
+    const received: Job[] = [];
+    const reminder = (series: string) =>
+      schedule(database.db, {
+        kind: "meeting-reminder",
+        series,
+        runAt: MONDAY_9AM,
+        repeat: "weekly",
+      });
+
+    expect(await reminder("meeting-reminder:group-7")).toBe(true);
+    expect(await reminder("meeting-reminder:group-9")).toBe(true);
+    await runDueJobs(
+      database.db,
+      new Map([["meeting-reminder", recordingHandler(received)]]),
+      minutesAfter(MONDAY_9AM, 1),
+      logger,
+    );
+
+    expect(received.length).toBe(2);
+    const rows = (await storedJobs()).map(({ key, series, status }) => ({ key, series, status }));
+    expect(rows).toEqual([
+      {
+        key: "meeting-reminder:group-7:2026-10-19",
+        series: "meeting-reminder:group-7",
+        status: "done",
+      },
+      {
+        key: "meeting-reminder:group-9:2026-10-19",
+        series: "meeting-reminder:group-9",
+        status: "done",
+      },
+      {
+        key: "meeting-reminder:group-7:2026-10-26",
+        series: "meeting-reminder:group-7",
+        status: "pending",
+      },
+      {
+        key: "meeting-reminder:group-9:2026-10-26",
+        series: "meeting-reminder:group-9",
+        status: "pending",
+      },
+    ]);
+  });
+
+  test("a daylight-saving change does not shift a 9:00 job", async () => {
+    // Saturday 2026-10-31 9:00 CDT; clocks fall back on Sunday 2026-11-01.
+    const saturday9am = new Date("2026-10-31T14:00:00.000Z");
+    await schedule(database.db, { kind: "bulletin", runAt: saturday9am, repeat: "daily" });
+
+    await runDueJobs(
+      database.db,
+      new Map([["bulletin", recordingHandler([])]]),
+      minutesAfter(saturday9am, 1),
+      logger,
+    );
+
+    const next = (await storedJobs())[1];
+    expect(next?.key).toBe("bulletin:2026-11-01");
+    // 9:00 CST is 15:00 UTC.
+    expect(next?.runAt).toEqual(new Date("2026-11-01T15:00:00.000Z"));
+  });
+
+  test("a repeating job missed for days resumes at its next future time", async () => {
+    const received: Job[] = [];
+    await schedule(database.db, { kind: "bulletin", runAt: MONDAY_9AM, repeat: "daily" });
+
+    // Thursday 10:00, three days and an hour after the first run was due.
+    await runDueJobs(
+      database.db,
+      new Map([["bulletin", recordingHandler(received)]]),
+      minutesAfter(MONDAY_9AM, 3 * 24 * 60 + 60),
+      logger,
+    );
+
+    expect(received.length).toBe(0);
+    expect((await storedJobs()).map(({ key, status }) => ({ key, status }))).toEqual([
+      { key: "bulletin:2026-10-19", status: "missed" },
+      { key: "bulletin:2026-10-23", status: "pending" },
+    ]);
+  });
+
   test("a job whose handler throws, or has no handler, is marked failed and logged", async () => {
     const handlers = new Map<string, JobHandler>([
       [
@@ -295,6 +407,46 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
     expect((await storedJobs()).map((job) => job.status)).toEqual(["running"]);
   });
 
+  test("ending a repeating job and queuing its next run happen together or not at all", async () => {
+    await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM, repeat: "weekly" });
+    // Makes queuing next week's run fail after the status change, as a crash in between would.
+    await database.db.execute(
+      sql`ALTER TABLE scheduled_jobs ADD CONSTRAINT test_refuse_next_run CHECK (run_at < '2026-10-20')`,
+    );
+
+    try {
+      const run = runDueJobs(
+        database.db,
+        new Map([["standings", recordingHandler([])]]),
+        minutesAfter(MONDAY_9AM, 1),
+        logger,
+      );
+      await expect(run).rejects.toThrow();
+    } finally {
+      await database.db.execute(
+        sql`ALTER TABLE scheduled_jobs DROP CONSTRAINT IF EXISTS test_refuse_next_run`,
+      );
+    }
+
+    // Not "done" with no next run, which would end the weekly job for good.
+    expect((await storedJobs()).map(({ key, status }) => ({ key, status }))).toEqual([
+      { key: "standings:2026-10-19", status: "running" },
+    ]);
+  });
+
+  test("a repeating job between 2:00 and 3:00 in Chicago is refused", async () => {
+    // 2:30 CDT; on spring-forward day 2:00-2:59 does not exist, so later runs would drift.
+    const monday230am = new Date("2026-10-19T07:30:00.000Z");
+
+    await expect(
+      schedule(database.db, { kind: "sync", runAt: monday230am, repeat: "daily" }),
+    ).rejects.toThrow("2:00");
+    expect(await schedule(database.db, { kind: "sync", runAt: monday230am, key: "sync:1" })).toBe(
+      true,
+    );
+    expect((await storedJobs()).map(({ repeat }) => repeat)).toEqual([null]);
+  });
+
   test("a job left running by a crash is marked failed, never rerun", async () => {
     const received: Job[] = [];
     await database.db.insert(scheduledJobs).values({
@@ -304,7 +456,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       status: "running",
     });
 
-    await failInterruptedJobs(database.db, logger);
+    await failInterruptedJobs(database.db, minutesAfter(MONDAY_9AM, 1), logger);
     await runDueJobs(
       database.db,
       new Map([["standings", recordingHandler(received)]]),
