@@ -29,6 +29,11 @@ function formatLine(
   return `[${timestamp}] [${level.toUpperCase()}] [${scope}] ${message}${suffix}`;
 }
 
+// Only the error's type: messages can hold personal data, e.g. a failed query's parameters.
+export function errorType(err: unknown): string {
+  return err instanceof Error ? err.constructor.name : typeof err;
+}
+
 export function createLogger(scope: string, writer: LogWriter = defaultWriter): Logger {
   return {
     info(message, meta) {

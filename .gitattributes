@@ -1,0 +1,2 @@
+# drizzle-kit writes these; GitHub collapses them in pull request diffs.
+migrations/meta/** linguist-generated=true

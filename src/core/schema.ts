@@ -2,7 +2,34 @@
 // `bun run db:generate` to create the matching SQL migration in migrations/.
 // `bun run db:migrate` to create the tables based from migrations/
 
-import { bigint, pgEnum, pgTable, text, timestamp } from "drizzle-orm/pg-core";
+import {
+  bigint,
+  bigserial,
+  index,
+  jsonb,
+  pgEnum,
+  pgTable,
+  text,
+  timestamp,
+} from "drizzle-orm/pg-core";
+
+export const jobStatus = pgEnum("job_status", ["pending", "running", "done", "failed", "missed"]);
+
+export type JobDetails = Record<string, unknown>;
+
+export const scheduledJobs = pgTable(
+  "scheduled_jobs",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    kind: text("kind").notNull(),
+    // Stops the same job being added twice, e.g. `announcement:42` or `standings:2026-10-19`.
+    key: text("key").notNull().unique(),
+    runAt: timestamp("run_at", { withTimezone: true }).notNull(),
+    details: jsonb("details").$type<JobDetails>().notNull().default({}),
+    status: jobStatus("status").notNull().default("pending"),
+  },
+  (table) => [index("scheduled_jobs_status_run_at_idx").on(table.status, table.runAt)],
+);
 
 export const draftStatus = pgEnum("draft_status", ["pending", "publishing", "published"]);
 
