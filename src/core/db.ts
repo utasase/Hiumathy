@@ -7,6 +7,9 @@ import * as schema from "./schema.ts";
 
 export type Database = BunSQLDatabase<typeof schema>;
 
+// The `tx` passed to the callback of `db.transaction`.
+export type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+
 export interface DatabaseHandle {
   readonly db: Database;
   close(): Promise<void>;
