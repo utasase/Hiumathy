@@ -3,6 +3,7 @@ import type { Client } from "discord.js";
 import type { BotConfig, ModuleName } from "./config.ts";
 import type { Database } from "./db.ts";
 import type { Logger } from "./logger.ts";
+import type { JobHandler } from "./scheduler.ts";
 
 export interface BotContext<TClient = Client> {
   readonly client: TClient;
@@ -12,7 +13,15 @@ export interface BotContext<TClient = Client> {
   readonly logger: Logger;
 }
 
+export interface ModuleSetup {
+  // Handlers for this module's scheduled jobs, by job kind.
+  readonly jobs?: Readonly<Record<string, JobHandler>>;
+}
+
+// What `register` gives back: nothing, or the module's setup.
+type Registered = ModuleSetup | undefined;
+
 export interface BotModule<TClient = Client> {
   readonly name: ModuleName;
-  register(context: BotContext<TClient>): void | Promise<void>;
+  register(context: BotContext<TClient>): Registered | Promise<Registered>;
 }

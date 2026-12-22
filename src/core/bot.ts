@@ -2,8 +2,9 @@ import { Events } from "discord.js";
 
 import type { BotConfig, ModuleName } from "./config.ts";
 import type { DatabaseHandle } from "./db.ts";
-import { createLogger, type LogWriter } from "./logger.ts";
+import { createLogger, errorType, type LogWriter } from "./logger.ts";
 import type { BotModule } from "./module.ts";
+import type { HandlersByKind, JobHandler, SchedulerHandle, startScheduler } from "./scheduler.ts";
 
 export type ShutdownSignal = "SIGINT" | "SIGTERM";
 
@@ -26,6 +27,17 @@ export interface StartBotOptions<TClient extends DiscordClientLike> {
   readonly database: DatabaseHandle;
   readonly logWriter?: LogWriter;
   readonly signals?: ProcessSignals;
+  readonly startScheduler: typeof startScheduler;
+}
+
+export type RegisterModulesOptions<TClient extends DiscordClientLike> = Pick<
+  StartBotOptions<TClient>,
+  "config" | "modules" | "client" | "database" | "logWriter"
+>;
+
+export interface ModuleRegistration {
+  readonly loadedModules: ModuleName[];
+  readonly jobHandlers: HandlersByKind;
 }
 
 export interface BotHandle {
@@ -36,8 +48,8 @@ export interface BotHandle {
 const SHUTDOWN_SIGNALS: readonly ShutdownSignal[] = ["SIGINT", "SIGTERM"];
 
 export async function registerEnabledModules<TClient extends DiscordClientLike>(
-  options: StartBotOptions<TClient>,
-): Promise<ModuleName[]> {
+  options: RegisterModulesOptions<TClient>,
+): Promise<ModuleRegistration> {
   const { config, modules, client, database, logWriter } = options;
   const logger = createLogger("bot", logWriter);
 
@@ -49,23 +61,30 @@ export async function registerEnabledModules<TClient extends DiscordClientLike>(
     modulesByName.set(mod.name, mod);
   }
 
+  const jobHandlers = new Map<string, JobHandler>();
   const loadedModules: ModuleName[] = [];
   for (const name of config.enabledModules) {
     const mod = modulesByName.get(name);
     if (!mod) {
       throw new Error(`Enabled module "${name}" is not provided`);
     }
-    await mod.register({
+    const setup = await mod.register({
       client,
       config,
       db: database.db,
       logger: createLogger(name, logWriter),
     });
+    for (const [kind, handler] of Object.entries(setup?.jobs ?? {})) {
+      if (jobHandlers.has(kind)) {
+        throw new Error(`Two handlers for job kind "${kind}"`);
+      }
+      jobHandlers.set(kind, handler);
+    }
     loadedModules.push(name);
     logger.info("Loaded module", { module: name });
   }
 
-  return loadedModules;
+  return { loadedModules, jobHandlers };
 }
 
 export async function startBot<TClient extends DiscordClientLike>(
@@ -75,6 +94,7 @@ export async function startBot<TClient extends DiscordClientLike>(
   const logger = createLogger("bot", logWriter);
 
   let stopPromise: Promise<void> | undefined;
+  let scheduler: Promise<SchedulerHandle | undefined> | undefined;
   const signalListeners: Array<[ShutdownSignal, () => void]> = [];
 
   const shutdown = (reason: string): Promise<void> => {
@@ -89,6 +109,9 @@ export async function startBot<TClient extends DiscordClientLike>(
         signalListeners.length = 0;
       }
       logger.info("Shutting down bot", { reason });
+      // Before Discord: a running job is told to stop and waited for, so it never posts through
+      // a closed client.
+      await (await scheduler)?.stop();
       await client.destroy();
       // After Discord, so no new interaction starts a query on a closed pool.
       await database.close();
@@ -97,19 +120,36 @@ export async function startBot<TClient extends DiscordClientLike>(
     return stopPromise;
   };
 
-  let loadedModules: ModuleName[];
+  let registration: ModuleRegistration;
   try {
-    loadedModules = await registerEnabledModules(options);
+    registration = await registerEnabledModules(options);
   } catch (err) {
     await shutdown("module-registration-failed");
     throw err;
   }
 
   client.once(Events.ClientReady, () => {
+    // A shutdown that began before Discord was ready is already closing the database.
+    if (stopPromise) {
+      return;
+    }
     logger.info("Bot is online", {
       user: client.user?.tag ?? "unknown",
-      modules: loadedModules,
+      modules: registration.loadedModules,
     });
+    // Only once Discord is ready, so a job due at startup can post.
+    scheduler = options
+      .startScheduler(database.db, registration.jobHandlers, createLogger("scheduler", logWriter))
+      .catch((err: unknown) => {
+        logger.error("Scheduler failed to start", { error: errorType(err) });
+        // Non-zero, so the restart policy brings the bot back.
+        process.exitCode = 1;
+        shutdown("scheduler-failed").catch((shutdownErr: unknown) => {
+          logger.error("Bot shutdown failed", { error: errorType(shutdownErr) });
+        });
+        // A failed start leaves nothing to stop.
+        return undefined;
+      });
   });
 
   if (signals) {
@@ -130,7 +170,7 @@ export async function startBot<TClient extends DiscordClientLike>(
   }
 
   return {
-    loadedModules,
+    loadedModules: registration.loadedModules,
     stop: () => shutdown("shutdown"),
   };
 }
