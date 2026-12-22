@@ -21,6 +21,8 @@ export interface BotConfig {
   };
   readonly channels: {
     readonly actionLog: string;
+    readonly announcements: string;
+    readonly announcementScreening: string;
   };
   readonly enabledModules: readonly ModuleName[];
 }
@@ -180,6 +182,12 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const officersRoleId = readSnowflake(env, "OFFICERS_ROLE_ID", issues);
   const membersRoleId = readSnowflake(env, "MEMBERS_ROLE_ID", issues);
   const actionLogChannelId = readSnowflake(env, "ACTION_LOG_CHANNEL_ID", issues);
+  const announcementsChannelId = readSnowflake(env, "ANNOUNCEMENTS_CHANNEL_ID", issues);
+  const announcementScreeningChannelId = readSnowflake(
+    env,
+    "ANNOUNCEMENT_SCREENING_CHANNEL_ID",
+    issues,
+  );
 
   const rawHouseRoles = readRequired(env, "HOUSE_ROLE_IDS", issues);
   const houseRoles = parseHouseRoleIds(rawHouseRoles, issues);
@@ -205,6 +213,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     },
     channels: {
       actionLog: actionLogChannelId,
+      announcements: announcementsChannelId,
+      announcementScreening: announcementScreeningChannelId,
     },
     enabledModules,
   };
