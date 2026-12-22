@@ -29,6 +29,13 @@
       "when": 1797951800497,
       "tag": "0003_repeating_jobs",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797956562310,
+      "tag": "0004_action_log",
+      "breakpoints": true
     }
   ]
 }

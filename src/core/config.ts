@@ -18,6 +18,7 @@ export interface BotConfig {
     readonly officers: string;
     readonly members: string;
     readonly houses: Readonly<Record<string, string>>;
+    readonly houseLeaders: Readonly<Record<string, string>>;
   };
   readonly channels: {
     readonly actionLog: string;
@@ -83,7 +84,7 @@ function validateUrl(
   }
 }
 
-function parseHouseRoleIds(raw: string, issues: string[]): Record<string, string> {
+function parseHouseRoleIds(raw: string, key: string, issues: string[]): Record<string, string> {
   if (!raw) {
     return {};
   }
@@ -94,7 +95,7 @@ function parseHouseRoleIds(raw: string, issues: string[]): Record<string, string
     .filter((entry) => entry.length > 0);
 
   if (entries.length === 0) {
-    issues.push("HOUSE_ROLE_IDS must contain at least one name:roleId pair");
+    issues.push(`${key} must contain at least one name:roleId pair`);
     return houses;
   }
 
@@ -105,7 +106,7 @@ function parseHouseRoleIds(raw: string, issues: string[]): Record<string, string
       colonIndex === entry.length - 1 ||
       entry.indexOf(":", colonIndex + 1) !== -1
     ) {
-      issues.push(`HOUSE_ROLE_IDS entry "${entry}" must follow the format name:roleId`);
+      issues.push(`${key} entry "${entry}" must follow the format name:roleId`);
       continue;
     }
 
@@ -114,18 +115,16 @@ function parseHouseRoleIds(raw: string, issues: string[]): Record<string, string
 
     if (!HOUSE_NAME_PATTERN.test(name)) {
       issues.push(
-        `HOUSE_ROLE_IDS house name "${name}" must use lowercase letters, digits, hyphens, or underscores`,
+        `${key} house name "${name}" must use lowercase letters, digits, hyphens, or underscores`,
       );
       continue;
     }
     if (!SNOWFLAKE_PATTERN.test(roleId)) {
-      issues.push(
-        `HOUSE_ROLE_IDS role ID for "${name}" must be a numeric Discord ID (17-20 digits)`,
-      );
+      issues.push(`${key} role ID for "${name}" must be a numeric Discord ID (17-20 digits)`);
       continue;
     }
     if (Object.hasOwn(houses, name)) {
-      issues.push(`HOUSE_ROLE_IDS contains duplicate house name "${name}"`);
+      issues.push(`${key} contains duplicate house name "${name}"`);
       continue;
     }
     houses[name] = roleId;
@@ -190,7 +189,10 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   );
 
   const rawHouseRoles = readRequired(env, "HOUSE_ROLE_IDS", issues);
-  const houseRoles = parseHouseRoleIds(rawHouseRoles, issues);
+  const houseRoles = parseHouseRoleIds(rawHouseRoles, "HOUSE_ROLE_IDS", issues);
+  // Optional until registry (#21) needs house leaders.
+  const rawHouseLeaderRoles = env.HOUSE_LEADER_ROLE_IDS?.trim() ?? "";
+  const houseLeaderRoles = parseHouseRoleIds(rawHouseLeaderRoles, "HOUSE_LEADER_ROLE_IDS", issues);
 
   const enabledModules = parseEnabledModules(env.ENABLED_MODULES, issues);
 
@@ -210,6 +212,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       officers: officersRoleId,
       members: membersRoleId,
       houses: houseRoles,
+      houseLeaders: houseLeaderRoles,
     },
     channels: {
       actionLog: actionLogChannelId,

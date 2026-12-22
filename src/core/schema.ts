@@ -51,11 +51,13 @@ export const draftedAnnouncements = pgTable("drafted_announcements", {
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 });
 
-export const loggedAnnouncements = pgTable("logged_announcements", {
+// Every officer action, e.g. `announcement.approve` on a draft. Holds Discord user IDs, so it
+// must be in the #45 data cleanup.
+export const actionLog = pgTable("action_log", {
   id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
-  draftId: bigint("draft_id", { mode: "number" })
-    .notNull()
-    .references(() => draftedAnnouncements.id),
-  approverId: text("approver_id").notNull(),
+  actorId: text("actor_id").notNull(),
+  action: text("action").notNull(),
+  // The database ID of the row acted on.
+  targetId: text("target_id").notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 });

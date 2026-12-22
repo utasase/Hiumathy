@@ -1,53 +1,36 @@
-import {
-  type Client,
-  EmbedBuilder,
-  type Message,
-  type MessageCreateOptions,
-  type MessagePayload,
-} from "discord.js";
+import type { Client, MessageCreateOptions } from "discord.js";
 
-import type { BotConfig } from "./config";
+import type { Database, Transaction } from "./db.ts";
+import { actionLog } from "./schema.ts";
 
-type ActionLoggerChannels = Pick<BotConfig["channels"], "actionLog">;
+// Shared by announcements, which writes it, and the data cleanup, which reads it.
+export const ANNOUNCEMENT_APPROVE_ACTION = "announcement.approve";
 
-export async function logAction(
+export interface ActionLogEntry {
+  // Who acted: an officer, or the bot's own user ID for scheduled jobs.
+  readonly actorId: string;
+  // What was done, as `<feature>.<verb>`, e.g. `announcement.approve`.
+  readonly action: string;
+  readonly targetId: string;
+}
+
+// Pass the transaction that makes the change, so the change and its log entry commit together.
+export async function recordAction(
+  db: Database | Transaction,
+  entry: ActionLogEntry,
+): Promise<void> {
+  await db.insert(actionLog).values(entry);
+}
+
+export async function postAction(
   client: Client,
-  channels: ActionLoggerChannels,
-  payload: string | MessagePayload | MessageCreateOptions,
-): Promise<Message> {
-  const expectedChannelId = channels.actionLog;
-  const channel = await client.channels.fetch(expectedChannelId);
-
-  if (!channel || channel.id !== expectedChannelId || !channel.isSendable()) {
+  actionLogChannelId: string,
+  message: MessageCreateOptions,
+): Promise<void> {
+  const channel = await client.channels.fetch(actionLogChannelId);
+  if (!channel || channel.id !== actionLogChannelId || !channel.isSendable()) {
     throw new Error("Configured action-log channel is unavailable or not text-based");
   }
 
-  return channel.send(payload);
+  await channel.send({ ...message, allowedMentions: { parse: [] } });
 }
-
-export function logPublishedAnnouncement(
-  client: Client,
-  channels: ActionLoggerChannels,
-  details: {
-    authorId: string;
-    approverId: string;
-    targetChannelId: string;
-    messageUrl: string;
-  },
-): Promise<Message> {
-  const { authorId, approverId, targetChannelId, messageUrl } = details;
-
-  const embed = new EmbedBuilder()
-    .setColor(0x2ecc71)
-    .setTitle("📢 Announcement Published")
-    .setDescription(`<@${authorId}>’s message was approved by <@${approverId}>.`)
-    .addFields(
-      { name: "Channel", value: `<#${targetChannelId}>`, inline: true },
-      { name: "Message", value: `[Jump to announcement](${messageUrl})`, inline: true },
-    )
-    .setTimestamp();
-
-  return logAction(client, channels, { embeds: [embed], allowedMentions: { parse: [] } });
-}
-
-// So on so forth for any bot actions that want to be logged
