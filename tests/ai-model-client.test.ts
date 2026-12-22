@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 
 import { createLogger } from "../src/core/logger.ts";
 
@@ -15,6 +15,7 @@ interface FakeServer {
 let server: ReturnType<typeof Bun.serve> | undefined;
 
 afterEach(() => {
+  setSystemTime();
   server?.stop(true);
   server = undefined;
 });
@@ -57,7 +58,7 @@ const request = {
   question: "is this right?",
 };
 
-function setup(options: { apiKey?: string; timeoutMs?: number; backoffMs?: number } = {}) {
+function setup(options: { apiKey?: string; timeoutMs?: number } = {}) {
   const fake = startFakeServer();
   const lines: string[] = [];
   const client = createModelClient({
@@ -68,7 +69,6 @@ function setup(options: { apiKey?: string; timeoutMs?: number; backoffMs?: numbe
     },
     logger: createLogger("ai", (_level, line) => lines.push(line)),
     timeoutMs: options.timeoutMs ?? 1_000,
-    backoffMs: options.backoffMs ?? 60_000,
   });
   return { fake, lines, client };
 }
@@ -132,10 +132,32 @@ describe("createModelClient", () => {
     const result = await client.ask(request);
 
     expect(result).toEqual({
-      kind: "reply",
+      kind: "offline",
       text: "My brain's offline right now, try again in a bit 💤",
     });
     expect(lines[0]).toContain('"outcome":"timeout"');
+  });
+
+  test("stalled body: replies with the offline message once the timeout passes", async () => {
+    const { fake, client } = setup({ timeoutMs: 200 });
+    fake.setHandler(
+      () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"choices":['));
+            },
+          }),
+          { headers: { "Content-Type": "application/json" } },
+        ),
+    );
+
+    const result = await client.ask(request);
+
+    expect(result).toEqual({
+      kind: "offline",
+      text: "My brain's offline right now, try again in a bit 💤",
+    });
   });
 
   test("HTTP error: replies with the offline message and logs the status", async () => {
@@ -145,7 +167,7 @@ describe("createModelClient", () => {
     const result = await client.ask(request);
 
     expect(result).toEqual({
-      kind: "reply",
+      kind: "offline",
       text: "My brain's offline right now, try again in a bit 💤",
     });
     expect(lines[0]).toContain('"outcome":"http_error"');
@@ -160,7 +182,7 @@ describe("createModelClient", () => {
     const result = await client.ask(request);
 
     expect(result).toEqual({
-      kind: "reply",
+      kind: "offline",
       text: "My brain's offline right now, try again in a bit 💤",
     });
   });
@@ -179,7 +201,7 @@ describe("createModelClient", () => {
     fake.setHandler(() => new Response("down", { status: 500 }));
 
     const offline = {
-      kind: "reply",
+      kind: "offline",
       text: "My brain's offline right now, try again in a bit 💤",
     } as const;
     expect(await client.ask(request)).toEqual(offline);
@@ -202,24 +224,44 @@ describe("createModelClient", () => {
     const result = await client.ask(request);
 
     expect(result).toEqual({
-      kind: "reply",
+      kind: "offline",
       text: "My brain's offline right now, try again in a bit 💤",
     });
     expect(fake.requests).toHaveLength(5);
   });
 
   test("back-off: ends after the pause and calls the model again", async () => {
-    const { fake, client } = setup({ backoffMs: 100 });
+    const { fake, client } = setup();
     fake.setHandler(() => new Response("down", { status: 500 }));
     await client.ask(request);
     await client.ask(request);
     await client.ask(request);
     expect(await client.ask(request)).toEqual({ kind: "paused" });
+    const pausedAt = Date.now();
 
-    await Bun.sleep(150);
+    setSystemTime(new Date(pausedAt + 2 * 60_000 - 1_000));
+    expect(await client.ask(request)).toEqual({ kind: "paused" });
+
+    setSystemTime(new Date(pausedAt + 2 * 60_000 + 1_000));
     fake.setHandler(() => completion("I'm back."));
 
     expect(await client.ask(request)).toEqual({ kind: "reply", text: "I'm back." });
     expect(fake.requests).toHaveLength(4);
+  });
+
+  test("back-off: in-flight failures do not shorten the next pause", async () => {
+    const { fake, client } = setup();
+    fake.setHandler(async () => {
+      await Bun.sleep(50);
+      return new Response("down", { status: 503 });
+    });
+    await Promise.all([1, 2, 3, 4, 5].map(() => client.ask(request)));
+    expect(await client.ask(request)).toEqual({ kind: "paused" });
+
+    setSystemTime(new Date(Date.now() + 2 * 60_000 + 1_000));
+    await client.ask(request);
+
+    expect(await client.ask(request)).not.toEqual({ kind: "paused" });
+    expect(fake.requests).toHaveLength(7);
   });
 });

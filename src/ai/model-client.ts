@@ -1,12 +1,12 @@
 import type { BotConfig } from "../core/config.ts";
 import { errorType, type Logger } from "../core/logger.ts";
 
-export const OFFLINE_REPLY = "My brain's offline right now, try again in a bit 💤";
-export const EMPTY_REPLY = "I've got nothing on that one.";
+const OFFLINE_REPLY = "My brain's offline right now, try again in a bit 💤";
+const EMPTY_REPLY = "I've got nothing on that one.";
 
 const MAX_TOKENS = 200;
 const DEFAULT_TIMEOUT_MS = 15_000;
-const DEFAULT_BACKOFF_MS = 2 * 60_000;
+const BACKOFF_MS = 2 * 60_000;
 const FAILURES_BEFORE_BACKOFF = 3;
 
 export interface ModelRequest {
@@ -23,12 +23,18 @@ export interface ModelReply {
   readonly text: string;
 }
 
+// The model could not answer; the caller replies with the text once.
+export interface ModelOffline {
+  readonly kind: "offline";
+  readonly text: string;
+}
+
 // The model is in back-off; the caller reacts 💤 instead of replying.
 export interface ModelPaused {
   readonly kind: "paused";
 }
 
-export type ModelResult = ModelReply | ModelPaused;
+export type ModelResult = ModelReply | ModelOffline | ModelPaused;
 
 export interface ModelClient {
   ask(request: ModelRequest): Promise<ModelResult>;
@@ -38,7 +44,6 @@ export interface ModelClientOptions {
   readonly llm: BotConfig["llm"];
   readonly logger: Logger;
   readonly timeoutMs?: number;
-  readonly backoffMs?: number;
 }
 
 interface Completion {
@@ -91,12 +96,13 @@ function parseCompletion(body: unknown): Completion {
 export function createModelClient(options: ModelClientOptions): ModelClient {
   const { llm, logger } = options;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const backoffMs = options.backoffMs ?? DEFAULT_BACKOFF_MS;
   const url = `${llm.baseUrl.replace(/\/+$/, "")}/chat/completions`;
 
   // In memory on purpose: a restart simply ends the pause early.
   let consecutiveFailures = 0;
   let pausedUntil = 0;
+  // Requests that started before the latest pause must not count toward the next one.
+  let pauseCount = 0;
 
   async function complete(request: ModelRequest): Promise<Completion> {
     const response = await fetch(url, {
@@ -130,6 +136,7 @@ export function createModelClient(options: ModelClientOptions): ModelClient {
         return { kind: "paused" };
       }
 
+      const pausesAtStart = pauseCount;
       const startedAt = performance.now();
       try {
         const completion = await complete(request);
@@ -144,11 +151,14 @@ export function createModelClient(options: ModelClientOptions): ModelClient {
         const text = completion.content.trim();
         return { kind: "reply", text: text === "" ? EMPTY_REPLY : text };
       } catch (err) {
-        consecutiveFailures += 1;
+        if (pausesAtStart === pauseCount) {
+          consecutiveFailures += 1;
+        }
         const backoff = consecutiveFailures >= FAILURES_BEFORE_BACKOFF;
         if (backoff) {
           consecutiveFailures = 0;
-          pausedUntil = Date.now() + backoffMs;
+          pauseCount += 1;
+          pausedUntil = Date.now() + BACKOFF_MS;
         }
         const timedOut = err instanceof Error && err.name === "TimeoutError";
         logger.warn("Model request failed", {
@@ -158,7 +168,7 @@ export function createModelClient(options: ModelClientOptions): ModelClient {
           ...(err instanceof HttpError ? { status: err.status } : { errorType: errorType(err) }),
           backoff,
         });
-        return { kind: "reply", text: OFFLINE_REPLY };
+        return { kind: "offline", text: OFFLINE_REPLY };
       }
     },
   };
