@@ -57,7 +57,6 @@ describe("feature module stubs", () => {
           config,
           db: mockModuleRegistrationDatabase(),
           logger: createLogger(mod.name, (_level, line) => logs.push(line)),
-          handleJobs: () => {},
         });
       }
     } finally {
@@ -86,7 +85,6 @@ describe("feature module stubs", () => {
       config: makeConfig(),
       db: mockModuleRegistrationDatabase(),
       logger: createLogger("announcements-test", () => {}),
-      handleJobs: () => {},
     });
 
     eventClient.emit(Events.MessageUpdate, partialMessage, partialMessage);

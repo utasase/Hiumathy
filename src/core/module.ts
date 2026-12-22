@@ -11,11 +11,17 @@ export interface BotContext<TClient = Client> {
   // The shared database. Features query through this and never open their own connection.
   readonly db: Database;
   readonly logger: Logger;
-  // Sets the handler for scheduled jobs of this kind. Throws if called after `register` returns.
-  handleJobs(kind: string, handler: JobHandler): void;
 }
+
+export interface ModuleSetup {
+  // Handlers for this module's scheduled jobs, by job kind.
+  readonly jobs?: Readonly<Record<string, JobHandler>>;
+}
+
+// What `register` gives back: nothing, or the module's setup.
+type Registered = ModuleSetup | undefined;
 
 export interface BotModule<TClient = Client> {
   readonly name: ModuleName;
-  register(context: BotContext<TClient>): void | Promise<void>;
+  register(context: BotContext<TClient>): Registered | Promise<Registered>;
 }

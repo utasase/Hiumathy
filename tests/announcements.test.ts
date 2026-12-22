@@ -224,7 +224,6 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
       }),
       db: handle.db,
       logger,
-      handleJobs: () => {},
     });
 
     expect((await row())?.status).toBe("pending");

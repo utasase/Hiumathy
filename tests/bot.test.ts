@@ -165,10 +165,13 @@ describe("registerEnabledModules", () => {
     const { jobHandlers } = await registerEnabledModules({
       config: makeConfig("points,announcements"),
       modules: [
-        { name: "points", register: ({ handleJobs }) => handleJobs("standings", postStandings) },
+        {
+          name: "points",
+          register: () => ({ jobs: { standings: postStandings } }),
+        },
         {
           name: "announcements",
-          register: ({ handleJobs }) => handleJobs("bulletin", draftBulletin),
+          register: () => ({ jobs: { bulletin: draftBulletin } }),
         },
       ],
       client: new FakeDiscordClient(),
@@ -186,10 +189,13 @@ describe("registerEnabledModules", () => {
       registerEnabledModules({
         config: makeConfig("points,announcements"),
         modules: [
-          { name: "points", register: ({ handleJobs }) => handleJobs("standings", async () => {}) },
+          {
+            name: "points",
+            register: () => ({ jobs: { standings: async () => {} } }),
+          },
           {
             name: "announcements",
-            register: ({ handleJobs }) => handleJobs("standings", async () => {}),
+            register: () => ({ jobs: { standings: async () => {} } }),
           },
         ],
         client: new FakeDiscordClient(),
@@ -197,30 +203,6 @@ describe("registerEnabledModules", () => {
         logWriter: () => {},
       }),
     ).rejects.toThrow('Two handlers for job kind "standings"');
-  });
-
-  test("refuses job handlers added after the modules have registered", async () => {
-    let lateHandleJobs: ((kind: string, handler: JobHandler) => void) | undefined;
-
-    const { jobHandlers } = await registerEnabledModules({
-      config: makeConfig("points"),
-      modules: [
-        {
-          name: "points",
-          register: ({ handleJobs }) => {
-            lateHandleJobs = handleJobs;
-          },
-        },
-      ],
-      client: new FakeDiscordClient(),
-      database: new FakeDatabase(),
-      logWriter: () => {},
-    });
-
-    expect(() => lateHandleJobs?.("standings", async () => {})).toThrow(
-      "Job handlers can only be added inside register",
-    );
-    expect([...jobHandlers.keys()]).toEqual([]);
   });
 });
 
@@ -392,7 +374,10 @@ describe("startBot", () => {
     await startBot({
       config: makeConfig("points"),
       modules: [
-        { name: "points", register: ({ handleJobs }) => handleJobs("standings", async () => {}) },
+        {
+          name: "points",
+          register: () => ({ jobs: { standings: async () => {} } }),
+        },
       ],
       client,
       database,

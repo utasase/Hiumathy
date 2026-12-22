@@ -62,35 +62,28 @@ export async function registerEnabledModules<TClient extends DiscordClientLike>(
   }
 
   const jobHandlers = new Map<string, JobHandler>();
-  let registering = true;
-  const handleJobs = (kind: string, handler: JobHandler): void => {
-    if (!registering) {
-      throw new Error("Job handlers can only be added inside register");
-    }
-    if (jobHandlers.has(kind)) {
-      throw new Error(`Two handlers for job kind "${kind}"`);
-    }
-    jobHandlers.set(kind, handler);
-  };
-
   const loadedModules: ModuleName[] = [];
   for (const name of config.enabledModules) {
     const mod = modulesByName.get(name);
     if (!mod) {
       throw new Error(`Enabled module "${name}" is not provided`);
     }
-    await mod.register({
+    const setup = await mod.register({
       client,
       config,
       db: database.db,
       logger: createLogger(name, logWriter),
-      handleJobs,
     });
+    for (const [kind, handler] of Object.entries(setup?.jobs ?? {})) {
+      if (jobHandlers.has(kind)) {
+        throw new Error(`Two handlers for job kind "${kind}"`);
+      }
+      jobHandlers.set(kind, handler);
+    }
     loadedModules.push(name);
     logger.info("Loaded module", { module: name });
   }
 
-  registering = false;
   return { loadedModules, jobHandlers };
 }
 
