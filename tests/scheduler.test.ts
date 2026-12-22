@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import type { Client } from "discord.js";
 import { sql } from "drizzle-orm";
 
 import { type DatabaseHandle, openDatabase, runMigrations } from "../src/core/db.ts";
@@ -12,13 +13,15 @@ import {
   schedule,
   startScheduler,
 } from "../src/core/scheduler.ts";
-import { scheduledJobs } from "../src/core/schema.ts";
+import { actionLog as actionLogTable, scheduledJobs } from "../src/core/schema.ts";
 
 import { createTestDatabase, hasTestDatabase, type TestDatabase } from "./helpers/test-database.ts";
 
 // Monday 2026-10-19, 9:00 in Chicago (CDT, UTC-5).
 const MONDAY_9AM = new Date("2026-10-19T14:00:00.000Z");
 const MINUTE = 60_000;
+const BOT_ID = "200000000000000009";
+const ACTION_LOG_CHANNEL_ID = "100000000000000003";
 
 function minutesAfter(instant: Date, minutes: number): Date {
   return new Date(instant.getTime() + minutes * MINUTE);
@@ -29,6 +32,39 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
   let secondConnection: DatabaseHandle;
   let logs: string[];
   const logger = createLogger("scheduler", (_level, line) => logs.push(line));
+  let posted: unknown[];
+  let failPosts: boolean;
+
+  // A ready Discord client whose only channel is the action log, recording what is posted there.
+  function actionLogClient(user: { id: string } | null = { id: BOT_ID }): Client {
+    const channel = {
+      id: ACTION_LOG_CHANNEL_ID,
+      isSendable: () => true,
+      send: async (payload: unknown) => {
+        if (failPosts) {
+          throw new Error("Discord is down");
+        }
+        posted.push(payload);
+        return {};
+      },
+    };
+    return {
+      user,
+      channels: { fetch: async (id: string) => (id === ACTION_LOG_CHANNEL_ID ? channel : null) },
+    } as unknown as Client;
+  }
+  const actionLog = { client: actionLogClient(), channelId: ACTION_LOG_CHANNEL_ID };
+
+  async function actionLogRows() {
+    return database.db
+      .select({
+        actorId: actionLogTable.actorId,
+        action: actionLogTable.action,
+        targetId: actionLogTable.targetId,
+      })
+      .from(actionLogTable)
+      .orderBy(actionLogTable.id);
+  }
 
   function recordingHandler(received: Job[], delayMs = 0): JobHandler {
     return async (job) => {
@@ -64,7 +100,10 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
 
   beforeEach(async () => {
     logs = [];
+    posted = [];
+    failPosts = false;
     await database.db.delete(scheduledJobs);
+    await database.db.delete(actionLogTable);
   });
 
   test("a due job runs once", async () => {
@@ -76,8 +115,8 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       key: "standings:2026-10-19",
     });
 
-    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger);
-    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 2), logger);
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger, actionLog);
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 2), logger, actionLog);
 
     expect(received.length).toBe(1);
     expect(await storedJobs()).toEqual([
@@ -101,6 +140,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       new Map([["standings", recordingHandler(received)]]),
       minutesAfter(MONDAY_9AM, -1),
       logger,
+      actionLog,
     );
 
     expect(received.length).toBe(0);
@@ -130,8 +170,8 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
 
     const now = minutesAfter(MONDAY_9AM, 1);
     await Promise.all([
-      runDueJobs(database.db, handlers, now, logger),
-      runDueJobs(secondConnection.db, handlers, now, logger),
+      runDueJobs(database.db, handlers, now, logger, actionLog),
+      runDueJobs(secondConnection.db, handlers, now, logger, actionLog),
     ]);
 
     expect(received.length).toBe(1);
@@ -152,6 +192,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       new Map([["reminder", recordingHandler(received)]]),
       minutesAfter(MONDAY_9AM, 5),
       logger,
+      actionLog,
     );
 
     expect(received.map(({ kind, runAt, details }) => ({ kind, runAt, details }))).toEqual([
@@ -172,7 +213,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
     ]);
     await schedule(database.db, { kind: "reminder", runAt: MONDAY_9AM, key: "reminder:none" });
 
-    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger);
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger, actionLog);
 
     expect(seen).toEqual([undefined, 0]);
   });
@@ -195,6 +236,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       new Map([["reminder", recordingHandler(received)]]),
       minutesAfter(MONDAY_9AM, 15),
       logger,
+      actionLog,
     );
 
     expect(received.length).toBe(1);
@@ -218,6 +260,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       new Map([["reminder", recordingHandler(received)]]),
       minutesAfter(MONDAY_9AM, 60),
       logger,
+      actionLog,
     );
 
     expect(received.length).toBe(0);
@@ -226,13 +269,50 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
     expect(logs[0]).toContain("[WARN] [scheduler] Missed scheduled job");
     expect(logs[0]).toContain('"kind":"reminder"');
     expect(logs[0]).not.toContain("private-detail");
+    expect(await actionLogRows()).toEqual([
+      { actorId: BOT_ID, action: "scheduler.missed", targetId: "reminder:7" },
+    ]);
+    expect(posted).toEqual([
+      {
+        content: "Missed scheduled job `reminder` (reminder:7), due Oct 19, 2026 at 9:00 AM.",
+        allowedMentions: { parse: [] },
+      },
+    ]);
+  });
+
+  test("a missed job is still recorded when posting to the action-log channel fails", async () => {
+    failPosts = true;
+    await schedule(database.db, { kind: "reminder", runAt: MONDAY_9AM, key: "reminder:7" });
+
+    await runDueJobs(database.db, new Map(), minutesAfter(MONDAY_9AM, 60), logger, actionLog);
+
+    expect((await storedJobs()).map((job) => job.status)).toEqual(["missed"]);
+    expect(await actionLogRows()).toEqual([
+      { actorId: BOT_ID, action: "scheduler.missed", targetId: "reminder:7" },
+    ]);
+    expect(logs.some((line) => line.includes("Could not post a missed job"))).toBe(true);
+  });
+
+  test("before the client is ready, a missed job is left pending and nothing is recorded", async () => {
+    await schedule(database.db, { kind: "reminder", runAt: MONDAY_9AM, key: "reminder:7" });
+
+    await expect(
+      runDueJobs(database.db, new Map(), minutesAfter(MONDAY_9AM, 60), logger, {
+        client: actionLogClient(null),
+        channelId: ACTION_LOG_CHANNEL_ID,
+      }),
+    ).rejects.toThrow("Discord client is not ready");
+
+    expect((await storedJobs()).map((job) => job.status)).toEqual(["pending"]);
+    expect(await actionLogRows()).toEqual([]);
+    expect(posted).toEqual([]);
   });
 
   test("a repeating job schedules its next run when it finishes", async () => {
     const handlers = new Map([["standings", recordingHandler([])]]);
     await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM, repeat: "weekly" });
 
-    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger);
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger, actionLog);
 
     expect(await storedJobs()).toEqual([
       {
@@ -271,6 +351,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       new Map([["meeting-reminder", recordingHandler(received)]]),
       minutesAfter(MONDAY_9AM, 1),
       logger,
+      actionLog,
     );
 
     expect(received.length).toBe(2);
@@ -309,6 +390,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       new Map([["bulletin", recordingHandler([])]]),
       minutesAfter(saturday9am, 1),
       logger,
+      actionLog,
     );
 
     const next = (await storedJobs())[1];
@@ -327,6 +409,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       new Map([["bulletin", recordingHandler(received)]]),
       minutesAfter(MONDAY_9AM, 3 * 24 * 60 + 60),
       logger,
+      actionLog,
     );
 
     expect(received.length).toBe(0);
@@ -348,7 +431,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
     await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM, key: "standings:1" });
     await schedule(database.db, { kind: "unknown", runAt: MONDAY_9AM, key: "unknown:1" });
 
-    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger);
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger, actionLog);
 
     expect((await storedJobs()).map(({ kind, status }) => ({ kind, status }))).toEqual([
       { kind: "standings", status: "failed" },
@@ -381,7 +464,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       key: "bulletin:1",
     });
 
-    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 2), logger, {
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 2), logger, actionLog, {
       timeLimitMs: 50,
     });
 
@@ -406,7 +489,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
     ]);
     await schedule(database.db, { kind: "standings", runAt: MONDAY_9AM, key: "standings:1" });
 
-    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger, {
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger, actionLog, {
       timeLimitMs: 50,
     });
 
@@ -425,7 +508,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
     ]);
     await schedule(database.db, { kind: "registry", runAt: MONDAY_9AM, key: "registry:1" });
 
-    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger);
+    await runDueJobs(database.db, handlers, minutesAfter(MONDAY_9AM, 1), logger, actionLog);
 
     expect((await storedJobs()).map((job) => job.status)).toEqual(["failed"]);
     expect(logs.length).toBe(1);
@@ -447,6 +530,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
         new Map([["standings", recordingHandler(received)]]),
         minutesAfter(MONDAY_9AM, 1),
         logger,
+        actionLog,
       );
       await expect(run).rejects.toThrow();
     } finally {
@@ -474,6 +558,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
         new Map([["standings", recordingHandler([])]]),
         minutesAfter(MONDAY_9AM, 1),
         logger,
+        actionLog,
       );
       await expect(run).rejects.toThrow();
     } finally {
@@ -516,6 +601,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       new Map([["standings", recordingHandler(received)]]),
       minutesAfter(MONDAY_9AM, 2),
       logger,
+      actionLog,
     );
 
     expect(received.length).toBe(0);
@@ -555,6 +641,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
         ],
       ]),
       logger,
+      actionLog,
     );
     await started;
     await scheduler.stop();
@@ -592,7 +679,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       key: "bulletin:1",
     });
 
-    const scheduler = await startScheduler(database.db, handlers, logger);
+    const scheduler = await startScheduler(database.db, handlers, logger, actionLog);
     await started;
     const outcome = await Promise.race([
       scheduler.stop().then(() => "stopped"),

@@ -1,10 +1,10 @@
 import { Events } from "discord.js";
 
 import type { BotConfig, ModuleName } from "./config.ts";
-import type { DatabaseHandle } from "./db.ts";
-import { createLogger, errorType, type LogWriter } from "./logger.ts";
+import type { Database, DatabaseHandle } from "./db.ts";
+import { createLogger, errorType, type Logger, type LogWriter } from "./logger.ts";
 import type { BotModule, CoreSetup, ModuleSetup } from "./module.ts";
-import type { HandlersByKind, JobHandler, SchedulerHandle, startScheduler } from "./scheduler.ts";
+import type { HandlersByKind, JobHandler, SchedulerHandle } from "./scheduler.ts";
 
 export type ShutdownSignal = "SIGINT" | "SIGTERM";
 
@@ -29,7 +29,12 @@ export interface StartBotOptions<TClient extends DiscordClientLike> {
   readonly database: DatabaseHandle;
   readonly logWriter?: LogWriter;
   readonly signals?: ProcessSignals;
-  readonly startScheduler: typeof startScheduler;
+  readonly startScheduler: (
+    db: Database,
+    handlers: HandlersByKind,
+    logger: Logger,
+    actionLog: { readonly client: TClient; readonly channelId: string },
+  ) => Promise<SchedulerHandle>;
 }
 
 export type RegisterModulesOptions<TClient extends DiscordClientLike> = Pick<
@@ -150,7 +155,10 @@ export async function startBot<TClient extends DiscordClientLike>(
     });
     // Only once Discord is ready, so a job due at startup can post.
     scheduler = options
-      .startScheduler(database.db, registration.jobHandlers, createLogger("scheduler", logWriter))
+      .startScheduler(database.db, registration.jobHandlers, createLogger("scheduler", logWriter), {
+        client,
+        channelId: config.channels.actionLog,
+      })
       .catch((err: unknown) => {
         logger.error("Scheduler failed to start", { error: errorType(err) });
         // Non-zero, so the restart policy brings the bot back.
