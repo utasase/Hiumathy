@@ -35,6 +35,9 @@ const CHARS_PER_TOKEN = 4;
 const START_MARKER = "<<<CHAT LOG START>>>";
 const END_MARKER = "<<<CHAT LOG END>>>";
 
+// One mixed class, so a removed run never leaves brackets on both sides to join into a new one.
+const ANGLE_BRACKET_RUN = /[<>‹›«»〈〉《》⟨⟩⟪⟫❮❯⦑⦒\u2329\u232a]{3,}/gu;
+
 /**
  * Walks the reply chain back from the message being asked about. Messages already in
  * `alreadyFetched` are reused so a chain inside the recent batch costs no extra API calls.
@@ -136,18 +139,15 @@ function readableText(text: string, names: DisplayNames): string {
 
 /**
  * Makes chat text safe to place between the markers: one line (so it cannot fake another
- * speaker's line) with no run of three "<" or ">" (so it can never form or close a marker).
+ * speaker's line) with no run of three angle brackets or lookalikes (so it can never form, or
+ * look like, a marker).
  */
 export function sanitizeChatText(text: string): string {
-  let result = text
+  return text
     .normalize("NFKC")
     .replace(/\p{Cf}/gu, "")
-    .replace(/\s+/g, " ");
-  // Removing one run can join two others (">>" + "<<<" + ">>"), so repeat until none is left.
-  let previous: string;
-  do {
-    previous = result;
-    result = result.replace(/<{3,}|>{3,}/g, "");
-  } while (result !== previous);
-  return result.replace(/\s+/g, " ").trim();
+    .replace(/\s+/g, " ")
+    .replace(ANGLE_BRACKET_RUN, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
