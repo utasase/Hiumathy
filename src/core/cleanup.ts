@@ -3,7 +3,7 @@
 
 import { and, eq, gt, inArray, lte, max, notInArray, sql } from "drizzle-orm";
 
-import { ANNOUNCEMENT_APPROVE_ACTION, postAction } from "./action_logger.ts";
+import { ANNOUNCEMENT_APPROVE_ACTION, postAction, recordAction } from "./action_logger.ts";
 import type { Database } from "./db.ts";
 import type { BotContext, ModuleSetup } from "./module.ts";
 import { nextChicagoTime, schedule } from "./scheduler.ts";
@@ -11,6 +11,7 @@ import { actionLog, draftedAnnouncements } from "./schema.ts";
 
 export const DATA_CLEANUP_JOB = "data-cleanup";
 const CLEANUP_HOUR = 4;
+const CLEANUP_ACTION = "cleanup.run";
 
 export interface DeletedCounts {
   readonly publishedDrafts: number;
@@ -29,7 +30,12 @@ function monthsBefore(now: Date, months: number): Date {
   return cutoff;
 }
 
-export async function deleteExpiredData(db: Database, now: Date): Promise<DeletedCounts> {
+// `botId` is recorded as the actor of the run's own action log entry, saved with the deletes.
+export async function deleteExpiredData(
+  db: Database,
+  now: Date,
+  botId: string,
+): Promise<DeletedCounts> {
   const cutoff = monthsBefore(now, 12);
   const monthCutoff = monthsBefore(now, 1);
   return db.transaction(async (tx) => {
@@ -77,6 +83,7 @@ export async function deleteExpiredData(db: Database, now: Date): Promise<Delete
       .delete(actionLog)
       .where(lte(actionLog.createdAt, cutoff))
       .returning({ id: actionLog.id });
+    await recordAction(tx, { actorId: botId, action: CLEANUP_ACTION, targetId: now.toISOString() });
     return {
       publishedDrafts: drafts.length,
       actionLogEntries: entries.length,
@@ -121,7 +128,11 @@ export async function dataCleanupSetup(
   return {
     jobs: {
       [DATA_CLEANUP_JOB]: async (job) => {
-        const deleted = await deleteExpiredData(db, job.runAt);
+        // Jobs start only once the client is ready, so the bot's user is known.
+        if (!client.user) {
+          throw new Error("Discord client is not ready");
+        }
+        const deleted = await deleteExpiredData(db, job.runAt, client.user.id);
         // The delete is already committed: if this post fails the data stays deleted and the
         // job is marked failed; the next run is tomorrow.
         await postAction(client, config.channels.actionLog, { content: summarize(deleted) });

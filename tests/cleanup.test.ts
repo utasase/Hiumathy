@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Client } from "discord.js";
+import { ne } from "drizzle-orm";
 
 import { DATA_CLEANUP_JOB, dataCleanupSetup, deleteExpiredData } from "../src/core/cleanup.ts";
 import { loadConfig } from "../src/core/config.ts";
@@ -19,6 +20,7 @@ const ONE_MONTH_AGO = new Date("2026-09-19T14:00:00.000Z");
 const TWO_MONTHS_AGO = new Date("2026-08-19T14:00:00.000Z");
 const ACTION_LOG_CHANNEL_ID = "100000000000000003";
 const OFFICER_ID = "200000000000000003";
+const BOT_ID = "200000000000000009";
 
 const config = loadConfig({
   HIUMATHY_TOKEN: "fake-token",
@@ -49,6 +51,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
       },
     };
     const client = {
+      user: { id: BOT_ID },
       channels: {
         fetch: async (id: string) => (id === ACTION_LOG_CHANNEL_ID ? actionLogChannel : null),
       },
@@ -104,10 +107,12 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
     return rows.map((row) => row.draftMessageId);
   }
 
+  // Leaves out the entry each cleanup run writes about itself.
   async function remainingActionTargets(): Promise<string[]> {
     const rows = await database.db
       .select({ targetId: actionLog.targetId })
       .from(actionLog)
+      .where(ne(actionLog.action, "cleanup.run"))
       .orderBy(actionLog.targetId);
     return rows.map((row) => row.targetId);
   }
@@ -136,7 +141,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
     await approve(reapproved, new Date(NOW.getTime() - DAY));
     await addDraft("never-published", "pending", new Date(NOW.getTime() - DAY));
 
-    const deleted = await deleteExpiredData(database.db, NOW);
+    const deleted = await deleteExpiredData(database.db, NOW, BOT_ID);
 
     expect(deleted.publishedDrafts).toBe(1);
     expect(await remainingDrafts()).toEqual([
@@ -152,7 +157,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
     await addAction("points.award", "364-days", DAYS_364_AGO);
     await addAction("points.award", "yesterday", new Date(NOW.getTime() - DAY));
 
-    const deleted = await deleteExpiredData(database.db, NOW);
+    const deleted = await deleteExpiredData(database.db, NOW, BOT_ID);
 
     expect(deleted).toEqual({ publishedDrafts: 0, actionLogEntries: 2, unpublishedDrafts: 0 });
     expect(await remainingActionTargets()).toEqual(["364-days", "yesterday"]);
@@ -162,7 +167,11 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
     await addAction("points.award", "feb-28-at-cutoff", new Date("2027-02-28T10:00:00.000Z"));
     await addAction("points.award", "feb-28-after-cutoff", new Date("2027-02-28T10:00:00.001Z"));
 
-    const deleted = await deleteExpiredData(database.db, new Date("2028-02-29T10:00:00.000Z"));
+    const deleted = await deleteExpiredData(
+      database.db,
+      new Date("2028-02-29T10:00:00.000Z"),
+      BOT_ID,
+    );
 
     expect(deleted).toEqual({ publishedDrafts: 0, actionLogEntries: 1, unpublishedDrafts: 0 });
     expect(await remainingActionTargets()).toEqual(["feb-28-after-cutoff"]);
@@ -179,7 +188,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
     const published = await addDraft("published-2-months-ago", "published", TWO_MONTHS_AGO);
     await approve(published, TWO_MONTHS_AGO);
 
-    const deleted = await deleteExpiredData(database.db, NOW);
+    const deleted = await deleteExpiredData(database.db, NOW, BOT_ID);
 
     expect(deleted).toEqual({ publishedDrafts: 0, actionLogEntries: 0, unpublishedDrafts: 2 });
     expect(await remainingDrafts()).toEqual([
@@ -193,7 +202,11 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
     await addDraft("feb-28-at-cutoff", "pending", new Date("2027-02-28T10:00:00.000Z"));
     await addDraft("feb-28-after-cutoff", "pending", new Date("2027-02-28T10:00:00.001Z"));
 
-    const deleted = await deleteExpiredData(database.db, new Date("2027-03-31T10:00:00.000Z"));
+    const deleted = await deleteExpiredData(
+      database.db,
+      new Date("2027-03-31T10:00:00.000Z"),
+      BOT_ID,
+    );
 
     expect(deleted.unpublishedDrafts).toBe(1);
     expect(await remainingDrafts()).toEqual(["draft-feb-28-after-cutoff"]);
@@ -214,6 +227,37 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
         allowedMentions: { parse: [] },
       },
     ]);
+  });
+
+  test("a cleanup run is saved in the action log as done by the bot", async () => {
+    await runCleanup(NOW);
+
+    const rows = await database.db
+      .select({
+        actorId: actionLog.actorId,
+        action: actionLog.action,
+        targetId: actionLog.targetId,
+      })
+      .from(actionLog);
+    expect(rows).toEqual([
+      { actorId: BOT_ID, action: "cleanup.run", targetId: "2026-10-19T14:00:00.000Z" },
+    ]);
+  });
+
+  test("a run before the client is ready deletes nothing and fails", async () => {
+    await approve(await addDraft("published-a-year-ago", "published"), ONE_YEAR_AGO);
+    const context = contextAt();
+    const notReady = { ...context, client: { channels: context.client.channels } as Client };
+    const setup = await dataCleanupSetup(notReady, NOW);
+
+    await expect(
+      setup.jobs?.[DATA_CLEANUP_JOB]?.(
+        { kind: DATA_CLEANUP_JOB, runAt: NOW, details: {} },
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow("Discord client is not ready");
+    expect(await remainingDrafts()).toEqual(["draft-published-a-year-ago"]);
+    expect(posted).toEqual([]);
   });
 
   test("a run with nothing to delete still posts a summary", async () => {

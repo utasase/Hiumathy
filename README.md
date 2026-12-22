@@ -45,7 +45,7 @@ These are the limits for member data the bot stores:
 - **Published announcement drafts**: 1 year after they were last published.
 - **Unpublished announcement drafts** (never published, or edited after publishing and not approved again): 1 month after they were created or last approved, whichever is later.
 
-Every day at 4:00 AM (Chicago time) the bot deletes action log entries and announcement drafts past these limits, then posts how many it deleted to the officers' action-log channel. It does not delete messages in that Discord channel. The other limits start applying when the features that store that data are added.
+Every day at 4:00 AM (Chicago time) the bot deletes action log entries and announcement drafts past these limits, records the run in the action log, and posts how many it deleted to the officers' action-log channel. It does not delete messages in that Discord channel. The other limits start applying when the features that store that data are added.
 
 ## Layout
 
