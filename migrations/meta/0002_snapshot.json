@@ -1,5 +1,5 @@
 {
-  "id": "2a2c8f18-4c1d-4308-be30-90dee9aacf63",
+  "id": "da26e2ee-6bef-4e66-a77c-ded8b8774372",
   "prevId": "0f560d3d-5fa4-4e3f-81f2-503b14f658d9",
   "version": "7",
   "dialect": "postgresql",
@@ -199,13 +199,15 @@
         },
         "repeat": {
           "name": "repeat",
-          "type": "text",
+          "type": "job_repeat",
+          "typeSchema": "public",
           "primaryKey": false,
           "notNull": false
         },
         "status": {
           "name": "status",
-          "type": "text",
+          "type": "job_status",
+          "typeSchema": "public",
           "primaryKey": false,
           "notNull": true,
           "default": "'pending'"
@@ -246,16 +248,7 @@
         }
       },
       "policies": {},
-      "checkConstraints": {
-        "scheduled_jobs_status_check": {
-          "name": "scheduled_jobs_status_check",
-          "value": "\"scheduled_jobs\".\"status\" IN ('pending', 'running', 'done', 'failed', 'missed')"
-        },
-        "scheduled_jobs_repeat_check": {
-          "name": "scheduled_jobs_repeat_check",
-          "value": "\"scheduled_jobs\".\"repeat\" IN ('daily', 'weekly')"
-        }
-      },
+      "checkConstraints": {},
       "isRLSEnabled": false
     }
   },
@@ -267,6 +260,25 @@
         "pending",
         "publishing",
         "published"
+      ]
+    },
+    "public.job_repeat": {
+      "name": "job_repeat",
+      "schema": "public",
+      "values": [
+        "daily",
+        "weekly"
+      ]
+    },
+    "public.job_status": {
+      "name": "job_status",
+      "schema": "public",
+      "values": [
+        "pending",
+        "running",
+        "done",
+        "failed",
+        "missed"
       ]
     }
   },
