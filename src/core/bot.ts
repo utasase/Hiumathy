@@ -3,7 +3,7 @@ import { Events } from "discord.js";
 import type { BotConfig, ModuleName } from "./config.ts";
 import type { DatabaseHandle } from "./db.ts";
 import { createLogger, errorType, type LogWriter } from "./logger.ts";
-import type { BotModule } from "./module.ts";
+import type { BotModule, CoreSetup, ModuleSetup } from "./module.ts";
 import type { HandlersByKind, JobHandler, SchedulerHandle, startScheduler } from "./scheduler.ts";
 
 export type ShutdownSignal = "SIGINT" | "SIGTERM";
@@ -23,6 +23,8 @@ export interface ProcessSignals {
 export interface StartBotOptions<TClient extends DiscordClientLike> {
   readonly config: BotConfig;
   readonly modules: readonly BotModule<TClient>[];
+  // Run before the modules, whichever are enabled.
+  readonly core?: readonly CoreSetup<TClient>[];
   readonly client: TClient;
   readonly database: DatabaseHandle;
   readonly logWriter?: LogWriter;
@@ -32,7 +34,7 @@ export interface StartBotOptions<TClient extends DiscordClientLike> {
 
 export type RegisterModulesOptions<TClient extends DiscordClientLike> = Pick<
   StartBotOptions<TClient>,
-  "config" | "modules" | "client" | "database" | "logWriter"
+  "config" | "modules" | "core" | "client" | "database" | "logWriter"
 >;
 
 export interface ModuleRegistration {
@@ -50,7 +52,7 @@ const SHUTDOWN_SIGNALS: readonly ShutdownSignal[] = ["SIGINT", "SIGTERM"];
 export async function registerEnabledModules<TClient extends DiscordClientLike>(
   options: RegisterModulesOptions<TClient>,
 ): Promise<ModuleRegistration> {
-  const { config, modules, client, database, logWriter } = options;
+  const { config, modules, core = [], client, database, logWriter } = options;
   const logger = createLogger("bot", logWriter);
 
   const modulesByName = new Map<ModuleName, BotModule<TClient>>();
@@ -62,6 +64,20 @@ export async function registerEnabledModules<TClient extends DiscordClientLike>(
   }
 
   const jobHandlers = new Map<string, JobHandler>();
+  const addJobs = (setup: ModuleSetup | undefined): void => {
+    for (const [kind, handler] of Object.entries(setup?.jobs ?? {})) {
+      if (jobHandlers.has(kind)) {
+        throw new Error(`Two handlers for job kind "${kind}"`);
+      }
+      jobHandlers.set(kind, handler);
+    }
+  };
+
+  const coreLogger = createLogger("core", logWriter);
+  for (const setup of core) {
+    addJobs(await setup({ client, config, db: database.db, logger: coreLogger }));
+  }
+
   const loadedModules: ModuleName[] = [];
   for (const name of config.enabledModules) {
     const mod = modulesByName.get(name);
@@ -74,12 +90,7 @@ export async function registerEnabledModules<TClient extends DiscordClientLike>(
       db: database.db,
       logger: createLogger(name, logWriter),
     });
-    for (const [kind, handler] of Object.entries(setup?.jobs ?? {})) {
-      if (jobHandlers.has(kind)) {
-        throw new Error(`Two handlers for job kind "${kind}"`);
-      }
-      jobHandlers.set(kind, handler);
-    }
+    addJobs(setup);
     loadedModules.push(name);
     logger.info("Loaded module", { module: name });
   }

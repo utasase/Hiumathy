@@ -7,6 +7,7 @@ import {
   failInterruptedJobs,
   type Job,
   type JobHandler,
+  nextChicagoTime,
   runDueJobs,
   schedule,
   startScheduler,
@@ -604,5 +605,34 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       ["sync", "failed"],
       ["bulletin", "pending"],
     ]);
+  });
+});
+
+describe("nextChicagoTime", () => {
+  test("gives today's time when it is still ahead", () => {
+    // 3:30 in Chicago.
+    expect(nextChicagoTime(new Date("2026-10-19T08:30:00.000Z"), 4)).toEqual(
+      new Date("2026-10-19T09:00:00.000Z"),
+    );
+  });
+
+  test("gives tomorrow's time when called exactly at it", () => {
+    expect(nextChicagoTime(new Date("2026-10-19T09:00:00.000Z"), 4)).toEqual(
+      new Date("2026-10-20T09:00:00.000Z"),
+    );
+  });
+
+  test("gives 4:00 in Chicago on the day clocks spring forward", () => {
+    // Midnight CST on 2027-03-14; 4:00 that day is CDT.
+    expect(nextChicagoTime(new Date("2027-03-14T06:00:00.000Z"), 4)).toEqual(
+      new Date("2027-03-14T09:00:00.000Z"),
+    );
+  });
+
+  test("gives 4:00 in Chicago on the day clocks fall back", () => {
+    // Midnight CDT on 2026-11-01; 4:00 that day is CST.
+    expect(nextChicagoTime(new Date("2026-11-01T05:00:00.000Z"), 4)).toEqual(
+      new Date("2026-11-01T10:00:00.000Z"),
+    );
   });
 });

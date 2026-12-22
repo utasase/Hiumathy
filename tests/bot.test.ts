@@ -204,6 +204,24 @@ describe("registerEnabledModules", () => {
       }),
     ).rejects.toThrow('Two handlers for job kind "standings"');
   });
+
+  test("rejects a module handler for one of the bot's own job kinds", async () => {
+    await expect(
+      registerEnabledModules({
+        config: makeConfig("points"),
+        modules: [
+          {
+            name: "points",
+            register: () => ({ jobs: { "data-cleanup": async () => {} } }),
+          },
+        ],
+        core: [() => ({ jobs: { "data-cleanup": async () => {} } })],
+        client: new FakeDiscordClient(),
+        database: new FakeDatabase(),
+        logWriter: () => {},
+      }),
+    ).rejects.toThrow('Two handlers for job kind "data-cleanup"');
+  });
 });
 
 describe("startBot", () => {
@@ -389,6 +407,56 @@ describe("startBot", () => {
     client.emit(Events.ClientReady, client);
 
     expect(scheduler.starts).toEqual([{ db: database.db, kinds: ["standings"] }]);
+  });
+
+  test("gives the bot's own setup the shared database and starts its jobs", async () => {
+    const client = clientThatWaitsForReady();
+    const database = new FakeDatabase();
+    const scheduler = new FakeScheduler();
+    const coreDatabases: Database[] = [];
+
+    await startBot({
+      config: makeConfig("points"),
+      modules: [{ name: "points", register: () => {} }],
+      core: [
+        ({ db }) => {
+          coreDatabases.push(db);
+          return { jobs: { "data-cleanup": async () => {} } };
+        },
+      ],
+      client,
+      database,
+      logWriter: () => {},
+      startScheduler: scheduler.start,
+    });
+    client.emit(Events.ClientReady, client);
+
+    expect(coreDatabases).toEqual([database.db]);
+    expect(scheduler.starts).toEqual([{ db: database.db, kinds: ["data-cleanup"] }]);
+  });
+
+  test("closes the database and destroys the client if the bot's own setup fails", async () => {
+    const client = new FakeDiscordClient();
+    const database = new FakeDatabase();
+
+    await expect(
+      startBot({
+        config: makeConfig("points"),
+        modules: [{ name: "points", register: () => {} }],
+        core: [
+          async () => {
+            throw new Error("database unreachable");
+          },
+        ],
+        client,
+        database,
+        logWriter: () => {},
+        startScheduler: new FakeScheduler().start,
+      }),
+    ).rejects.toThrow("database unreachable");
+
+    expect(database.closeCount).toBe(1);
+    expect(client.destroyCount).toBe(1);
   });
 
   test("stops the scheduler before the Discord client and the database", async () => {

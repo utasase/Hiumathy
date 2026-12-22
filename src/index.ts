@@ -1,4 +1,5 @@
 import { startBot } from "./core/bot.ts";
+import { dataCleanupSetup } from "./core/cleanup.ts";
 import { createDiscordClient } from "./core/client.ts";
 import { ConfigError, loadConfig } from "./core/config.ts";
 import { openDatabase } from "./core/db.ts";
@@ -28,6 +29,7 @@ async function main(): Promise<void> {
   await startBot({
     config,
     modules: FEATURE_MODULES,
+    core: [dataCleanupSetup],
     client,
     database,
     signals: process,

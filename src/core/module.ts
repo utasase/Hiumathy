@@ -21,6 +21,11 @@ export interface ModuleSetup {
 // What `register` gives back: nothing, or the module's setup.
 type Registered = ModuleSetup | undefined;
 
+// Setup the bot always runs, whichever modules are enabled, e.g. the data cleanup.
+export type CoreSetup<TClient = Client> = (
+  context: BotContext<TClient>,
+) => Registered | Promise<Registered>;
+
 export interface BotModule<TClient = Client> {
   readonly name: ModuleName;
   register(context: BotContext<TClient>): Registered | Promise<Registered>;
