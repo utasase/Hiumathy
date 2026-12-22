@@ -34,6 +34,17 @@ bun run lint
 
 Database tests run against real Postgres when `TEST_DATABASE_URL` is set (see `.env.example`) and are skipped otherwise. CI always runs them.
 
+## Data retention
+
+Every day at 4:00 AM (Chicago time) the bot deletes member data past these limits and posts how many records it deleted to the officers' action log:
+
+- **Registry link** (Discord account to member): kept while the person is a member, deleted 1 year after their membership lapses.
+- **Points history**: the current school year plus 1 past year.
+- **Attendance records**: 1 year.
+- **Action log**, including announcement approvals: 1 year.
+
+Today the bot stores only announcement approvals from this list. Each other limit starts applying when the feature that stores that data is added.
+
 ## Layout
 
 - `src/index.ts`: Entrypoint that loads config, creates the Discord client, and starts enabled modules.

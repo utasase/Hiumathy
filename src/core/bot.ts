@@ -23,6 +23,8 @@ export interface ProcessSignals {
 export interface StartBotOptions<TClient extends DiscordClientLike> {
   readonly config: BotConfig;
   readonly modules: readonly BotModule<TClient>[];
+  // Handlers for the bot's own scheduled jobs, by job kind.
+  readonly coreJobs?: Readonly<Record<string, JobHandler>>;
   readonly client: TClient;
   readonly database: DatabaseHandle;
   readonly logWriter?: LogWriter;
@@ -32,7 +34,7 @@ export interface StartBotOptions<TClient extends DiscordClientLike> {
 
 export type RegisterModulesOptions<TClient extends DiscordClientLike> = Pick<
   StartBotOptions<TClient>,
-  "config" | "modules" | "client" | "database" | "logWriter"
+  "config" | "modules" | "coreJobs" | "client" | "database" | "logWriter"
 >;
 
 export interface ModuleRegistration {
@@ -50,7 +52,7 @@ const SHUTDOWN_SIGNALS: readonly ShutdownSignal[] = ["SIGINT", "SIGTERM"];
 export async function registerEnabledModules<TClient extends DiscordClientLike>(
   options: RegisterModulesOptions<TClient>,
 ): Promise<ModuleRegistration> {
-  const { config, modules, client, database, logWriter } = options;
+  const { config, modules, coreJobs, client, database, logWriter } = options;
   const logger = createLogger("bot", logWriter);
 
   const modulesByName = new Map<ModuleName, BotModule<TClient>>();
@@ -61,7 +63,7 @@ export async function registerEnabledModules<TClient extends DiscordClientLike>(
     modulesByName.set(mod.name, mod);
   }
 
-  const jobHandlers = new Map<string, JobHandler>();
+  const jobHandlers = new Map<string, JobHandler>(Object.entries(coreJobs ?? {}));
   const loadedModules: ModuleName[] = [];
   for (const name of config.enabledModules) {
     const mod = modulesByName.get(name);

@@ -110,6 +110,12 @@ function addChicagoDays(instant: Date, days: number): Date {
   return fromChicago({ ...wall, day: wall.day + days });
 }
 
+// The first time after `after` that the clock in Chicago reads `hour`:00.
+export function nextChicagoTime(after: Date, hour: number): Date {
+  const today = fromChicago({ ...toChicago(after), hour, minute: 0, second: 0 });
+  return today > after ? today : addChicagoDays(today, 1);
+}
+
 // Returns false if a job with the same key already exists
 export async function schedule(db: Database, job: NewJob): Promise<boolean> {
   // On spring-forward day 2:00-2:59 does not exist, so every later run would land an hour early.

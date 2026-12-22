@@ -204,6 +204,45 @@ describe("registerEnabledModules", () => {
       }),
     ).rejects.toThrow('Two handlers for job kind "standings"');
   });
+
+  test("collects the bot's own job handlers before the modules'", async () => {
+    const cleanUp: JobHandler = async () => {};
+
+    const { jobHandlers } = await registerEnabledModules({
+      config: makeConfig("points"),
+      modules: [
+        {
+          name: "points",
+          register: () => ({ jobs: { standings: async () => {} } }),
+        },
+      ],
+      coreJobs: { "data-cleanup": cleanUp },
+      client: new FakeDiscordClient(),
+      database: new FakeDatabase(),
+      logWriter: () => {},
+    });
+
+    expect([...jobHandlers.keys()]).toEqual(["data-cleanup", "standings"]);
+    expect(jobHandlers.get("data-cleanup")).toBe(cleanUp);
+  });
+
+  test("rejects a module handler for one of the bot's own job kinds", async () => {
+    await expect(
+      registerEnabledModules({
+        config: makeConfig("points"),
+        modules: [
+          {
+            name: "points",
+            register: () => ({ jobs: { "data-cleanup": async () => {} } }),
+          },
+        ],
+        coreJobs: { "data-cleanup": async () => {} },
+        client: new FakeDiscordClient(),
+        database: new FakeDatabase(),
+        logWriter: () => {},
+      }),
+    ).rejects.toThrow('Two handlers for job kind "data-cleanup"');
+  });
 });
 
 describe("startBot", () => {
@@ -389,6 +428,25 @@ describe("startBot", () => {
     client.emit(Events.ClientReady, client);
 
     expect(scheduler.starts).toEqual([{ db: database.db, kinds: ["standings"] }]);
+  });
+
+  test("starts the scheduler with the bot's own job handlers too", async () => {
+    const client = clientThatWaitsForReady();
+    const database = new FakeDatabase();
+    const scheduler = new FakeScheduler();
+
+    await startBot({
+      config: makeConfig("points"),
+      modules: [{ name: "points", register: () => {} }],
+      coreJobs: { "data-cleanup": async () => {} },
+      client,
+      database,
+      logWriter: () => {},
+      startScheduler: scheduler.start,
+    });
+    client.emit(Events.ClientReady, client);
+
+    expect(scheduler.starts).toEqual([{ db: database.db, kinds: ["data-cleanup"] }]);
   });
 
   test("stops the scheduler before the Discord client and the database", async () => {
