@@ -17,11 +17,10 @@ const REPEAT_DAYS: Readonly<Record<JobRepeat, number>> = { daily: 1, weekly: 7 }
 
 const MISSED_ACTION = "scheduler.missed";
 
-const missedTimeFormatter = new Intl.DateTimeFormat("en-US", {
-  timeZone: TIME_ZONE,
-  dateStyle: "medium",
-  timeStyle: "short",
-});
+// Discord shows `<t:seconds:f>` as a date and time in each reader's own time zone.
+function discordTimestamp(instant: Date): string {
+  return `<t:${Math.floor(instant.getTime() / 1000)}:f>`;
+}
 
 // Where missed jobs are reported: the action log table, then the officers' channel.
 export interface ActionLogDestination {
@@ -249,9 +248,7 @@ async function markMissedJobs(
   for (const job of missed) {
     logger.warn("Missed scheduled job", jobMeta(job));
     // Details are left out: they can hold personal data.
-    const content =
-      `Missed scheduled job \`${job.kind}\` (${job.key}), ` +
-      `due ${missedTimeFormatter.format(job.runAt)}.`;
+    const content = `Missed scheduled job \`${job.kind}\` (${job.key}), due ${discordTimestamp(job.runAt)}.`;
     try {
       await postAction(actionLog.client, actionLog.channelId, { content });
     } catch (err) {

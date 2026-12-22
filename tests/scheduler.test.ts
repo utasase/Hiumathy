@@ -274,7 +274,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
     ]);
     expect(posted).toEqual([
       {
-        content: "Missed scheduled job `reminder` (reminder:7), due Oct 19, 2026 at 9:00 AM.",
+        content: "Missed scheduled job `reminder` (reminder:7), due <t:1792418400:f>.",
         allowedMentions: { parse: [] },
       },
     ]);
