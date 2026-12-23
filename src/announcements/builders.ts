@@ -14,7 +14,7 @@ interface PublishedDetails {
   messageUrl: string;
 }
 
-type DraftStatus =
+export type DraftStatus =
   | { state: "pending"; draftId: string; authorId: string; announcementUrl?: string | undefined }
   | {
       state: "published";
