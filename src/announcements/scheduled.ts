@@ -1,6 +1,7 @@
 import {
   ActionRowBuilder,
   type ButtonInteraction,
+  type Client,
   EmbedBuilder,
   ModalBuilder,
   type ModalSubmitInteraction,
@@ -20,8 +21,12 @@ import {
   authorizeOfficer,
   byDraft,
   finishWith,
+  lastApproverId,
   openReview,
+  PostedButNotSavedError,
+  publishDraft,
   replyEphemeral,
+  restorePendingPrompt,
   settleFollowUps,
   showStatus,
 } from "./drafts.ts";
@@ -52,6 +57,14 @@ interface ScheduleContext {
   readonly logger: Logger;
 }
 
+interface ScheduledPostContext {
+  readonly client: Client;
+  readonly bulletinChannelId: string;
+  readonly actionLogChannelId: string;
+  readonly db: Database;
+  readonly logger: Logger;
+}
+
 interface PostDetails {
   readonly draftMessageId: string;
   // When the officer approved it: an edit after this means the approved text changed.
@@ -61,6 +74,13 @@ interface PostDetails {
 // #endregion
 
 // #region Helpers
+
+function parsePostDetails(details: JobDetails): PostDetails | undefined {
+  const { draftMessageId, approvedAt } = details;
+  return typeof draftMessageId === "string" && typeof approvedAt === "number"
+    ? { draftMessageId, approvedAt }
+    : undefined;
+}
 
 function timeProblem(text: string, now: number): Date | string {
   const parsed = parseChicagoDateTime(text);
@@ -186,6 +206,85 @@ export async function handleScheduleSubmit(
   } catch (error) {
     logger.error("Failed to schedule announcement", { error: errorType(error) });
     await finish("Failed to schedule. Nothing was changed; try again.");
+  }
+}
+
+// The scheduled job: posts the approved draft, by default to the bulletin channel.
+export async function postScheduledAnnouncement(
+  details: JobDetails,
+  signal: AbortSignal,
+  { client, bulletinChannelId, actionLogChannelId, db, logger }: ScheduledPostContext,
+): Promise<void> {
+  const post = parsePostDetails(details);
+  if (!post) {
+    throw new Error("Scheduled post has invalid details");
+  }
+  const { draftMessageId } = post;
+
+  // Only one caller can move a scheduled draft to publishing.
+  const [draft] = await db
+    .update(draftedAnnouncements)
+    .set({ status: "publishing" })
+    .where(and(byDraft(draftMessageId), eq(draftedAnnouncements.status, "scheduled")))
+    .returning();
+  if (!draft) {
+    logger.info("Skipped a scheduled post whose draft is no longer scheduled", { draftMessageId });
+    return;
+  }
+
+  let posted = false;
+  try {
+    const channel = await client.channels.fetch(draft.sourceChannelId);
+    if (!channel?.isSendable()) {
+      throw new Error("The draft's channel is unavailable");
+    }
+    const { messages } = channel;
+
+    const draftMessage = await messages.fetch({ message: draftMessageId, force: true });
+    if ((draftMessage.editedTimestamp ?? 0) > post.approvedAt) {
+      logger.info("Skipped a scheduled post edited after approval", { draftMessageId });
+      return;
+    }
+
+    const outcome = await publishDraft({
+      client,
+      db,
+      logger,
+      actionLogChannelId,
+      draft,
+      draftMessage,
+      channelId: bulletinChannelId,
+      approverId: await lastApproverId(db, draft.id),
+      logApproval: false,
+      prompt: draft.botMessageId ? { messages, id: draft.botMessageId } : undefined,
+      signal,
+    });
+    if (!outcome.posted) {
+      logger.warn("A scheduled post could not go out", { draftMessageId, reason: outcome.reason });
+      return;
+    }
+    posted = true;
+  } catch (error) {
+    if (error instanceof PostedButNotSavedError) {
+      posted = true;
+      await settleFollowUps(logger, "Could not report an unsaved scheduled post", [
+        postAction(client, actionLogChannelId, {
+          content: `Scheduled post #${draft.id} went out but couldn't be saved; check it before approving it again.`,
+        }),
+      ]);
+    }
+    throw error;
+  } finally {
+    if (!posted) {
+      // Back to pending with an Approve button, so officers can approve it again.
+      await db
+        .update(draftedAnnouncements)
+        .set({ status: "pending" })
+        .where(byDraft(draftMessageId));
+      await settleFollowUps(logger, "Could not reset the prompt of an unposted scheduled draft", [
+        restorePendingPrompt(client, draft),
+      ]);
+    }
   }
 }
 
