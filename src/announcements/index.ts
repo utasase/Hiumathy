@@ -19,7 +19,12 @@ import {
 } from "./approval.ts";
 import { APPROVAL_BUTTON_PREFIX } from "./builders.ts";
 import { submitDraftCommand } from "./command.ts";
-import { handleScheduleButton, SCHEDULE_BUTTON_PREFIX } from "./scheduled.ts";
+import {
+  handleScheduleButton,
+  handleScheduleSubmit,
+  SCHEDULE_BUTTON_PREFIX,
+  SCHEDULE_MODAL_PREFIX,
+} from "./scheduled.ts";
 
 const MIN_DRAFT_LENGTH: number = 200;
 
@@ -64,6 +69,12 @@ export const announcementsModule: BotModule = {
     });
 
     const officersRoleId = config.roles.officers;
+    const scheduling = {
+      bulletinChannelId: config.channels.bulletin,
+      actionLogChannelId: config.channels.actionLog,
+      db,
+      logger,
+    };
 
     client.on(Events.InteractionCreate, (interaction) => {
       const onError = (label: string) => (error: unknown) => {
@@ -76,6 +87,14 @@ export const announcementsModule: BotModule = {
         void handleSubmitDraftCommand(interaction, officersRoleId, db).catch(
           onError("Failed to handle submit-draft command"),
         );
+      } else if (
+        interaction.isModalSubmit() &&
+        interaction.customId.startsWith(SCHEDULE_MODAL_PREFIX)
+      ) {
+        void handleScheduleSubmit(interaction, {
+          ...scheduling,
+          officerRoleId: officersRoleId,
+        }).catch(onError("Failed to handle the schedule form"));
       }
     });
 

@@ -17,6 +17,14 @@ interface PublishedDetails {
 export type DraftStatus =
   | { state: "pending"; draftId: string; authorId: string; announcementUrl?: string | undefined }
   | {
+      state: "scheduled";
+      draftId: string;
+      authorId: string;
+      approverId: string;
+      targetChannelId: string;
+      postsAt: string;
+    }
+  | {
       state: "published";
       draftId: string;
       authorId: string;
@@ -28,7 +36,7 @@ export type DraftStatus =
 export function buildStatusEmbed(status: DraftStatus): EmbedBuilder {
   const embed = new EmbedBuilder().setFooter({ text: draftFooter(status.draftId) }).setTimestamp();
 
-  if (status.announcementUrl) {
+  if (status.state !== "scheduled" && status.announcementUrl) {
     embed.addFields({
       name: "Announcement",
       value: `[Jump to announcement](${status.announcementUrl})`,
@@ -45,6 +53,18 @@ export function buildStatusEmbed(status: DraftStatus): EmbedBuilder {
       .addFields(
         { name: "Submitted By", value: `<@${status.authorId}>`, inline: true },
         { name: "Status", value: "Pending Review", inline: true },
+      );
+  }
+
+  if (status.state === "scheduled") {
+    return embed
+      .setColor(0x3498db)
+      .setTitle("🕒 Announcement Scheduled")
+      .addFields(
+        { name: "Submitted By", value: `<@${status.authorId}>`, inline: true },
+        { name: "Approved By", value: `<@${status.approverId}>`, inline: true },
+        { name: "Posts To", value: `<#${status.targetChannelId}>`, inline: true },
+        { name: "Posts At", value: `${status.postsAt} Central time`, inline: true },
       );
   }
 

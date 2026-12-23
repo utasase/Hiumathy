@@ -12,6 +12,7 @@ import {
   type MessageContextMenuCommandInteraction,
   MessageFlags,
   type MessageManager,
+  type ModalSubmitInteraction,
   type Role,
 } from "discord.js";
 import { and, desc, eq } from "drizzle-orm";
@@ -49,9 +50,9 @@ export const MESSAGES = {
 
 export type DraftRow = typeof draftedAnnouncements.$inferSelect;
 
-type OfficerInteraction = ButtonInteraction | ChannelSelectMenuInteraction;
+type OfficerInteraction = ButtonInteraction | ChannelSelectMenuInteraction | ModalSubmitInteraction;
 
-type ReviewInteraction = ButtonInteraction;
+type ReviewInteraction = ButtonInteraction | ModalSubmitInteraction;
 
 type IdTuples = { 1: [string]; 2: [string, string]; 3: [string, string, string] };
 
@@ -122,7 +123,7 @@ async function lastApproverId(db: Database, draftRowId: number): Promise<string 
 }
 
 // Runs steps that must not stop each other, e.g. the action-log post and the prompt edit.
-async function settleFollowUps(
+export async function settleFollowUps(
   logger: Logger,
   label: string,
   steps: readonly Promise<unknown>[],
@@ -216,8 +217,8 @@ export async function openReview(
     }
   | undefined
 > {
-  const reviewStartedAt = interaction.message.createdTimestamp;
-  if (!interaction.channel) {
+  const reviewStartedAt = interaction.message?.createdTimestamp;
+  if (!interaction.channel || reviewStartedAt === undefined) {
     await replyEphemeral(interaction, { content: MESSAGES.invalidInteraction });
     return undefined;
   }
