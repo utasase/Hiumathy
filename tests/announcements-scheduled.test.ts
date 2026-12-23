@@ -1,6 +1,11 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import type { ButtonInteraction, Client, ModalSubmitInteraction } from "discord.js";
+import type {
+  ButtonInteraction,
+  ChatInputCommandInteraction,
+  Client,
+  ModalSubmitInteraction,
+} from "discord.js";
 import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sql";
 
@@ -13,7 +18,11 @@ import * as schema from "../src/core/schema.ts";
 
 import { handleConfirmAnnouncement } from "../src/announcements/approval.ts";
 import { announcementsModule } from "../src/announcements/index.ts";
-import { handleScheduleSubmit, recoverStuckPosts } from "../src/announcements/scheduled.ts";
+import {
+  handleScheduledCommand,
+  handleScheduleSubmit,
+  recoverStuckPosts,
+} from "../src/announcements/scheduled.ts";
 import { createTestDatabase, hasTestDatabase, type TestDatabase } from "./helpers/test-database.ts";
 
 const OFFICER_ROLE = "100000000000000001";
@@ -142,6 +151,32 @@ describe("scheduling without the database", () => {
   });
 });
 
+describe("/scheduled without the database", () => {
+  const db = drizzle.mock({ schema }); // these paths must return before touching the database
+
+  test.each(["list", "cancel"])("a non-officer cannot use /scheduled %s", async (subcommand) => {
+    const interaction = {
+      commandName: "scheduled",
+      guildId: GUILD,
+      member: { roles: [MEMBER_ROLE] },
+      user: { id: APPROVER },
+      options: { getSubcommand: () => subcommand, getInteger: () => 1 },
+      deferReply: mock(async (_options: unknown) => {}),
+      editReply: mock(async (_options: unknown) => {}),
+    };
+    await handleScheduledCommand(interaction as unknown as ChatInputCommandInteraction, {
+      officerRoleId: OFFICER_ROLE,
+      actionLogChannelId: LOG_CHANNEL,
+      db,
+      logger,
+    });
+    expect(interaction.deferReply).toHaveBeenCalledWith({ flags: 64 });
+    expect(interaction.editReply).toHaveBeenCalledWith({
+      content: "Only officers can see or cancel scheduled posts.",
+    });
+  });
+});
+
 describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
   let database: TestDatabase;
   let nextId = 300000000000000000n;
@@ -157,6 +192,8 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
 
   beforeEach(async () => {
     await database.db.delete(schema.scheduledJobs);
+    await database.db.delete(schema.draftedAnnouncements);
+    await database.db.delete(schema.actionLog);
   });
 
   /** A pending draft, a fake Discord around it, and a way to start the bot on it. */
@@ -252,6 +289,25 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
       return { interaction, replied: replied.promise };
     }
 
+    async function slash(subcommand: "list" | "cancel", id?: number, userId = APPROVER) {
+      const { client } = await startBot();
+      const replied = Promise.withResolvers<string>();
+      client.emit("interactionCreate", {
+        ...notAButton,
+        isModalSubmit: () => false,
+        isChatInputCommand: () => true,
+        commandName: "scheduled",
+        guildId: GUILD,
+        member: { roles: [OFFICER_ROLE] },
+        user: { id: userId },
+        client: { user: BOT, channels: { fetch: fetchChannel } },
+        options: { getSubcommand: () => subcommand, getInteger: () => id ?? null },
+        deferReply: async () => {},
+        editReply: async (options: { content: string }) => replied.resolve(options.content),
+      });
+      return replied.promise;
+    }
+
     async function schedulePost(when: string, userId = APPROVER) {
       const { client } = await startBot();
       const { interaction, replied } = modalSubmit(when, userId);
@@ -272,7 +328,8 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
       return database.db
         .select({ actorId: schema.actionLog.actorId, action: schema.actionLog.action })
         .from(schema.actionLog)
-        .where(eq(schema.actionLog.targetId, String(draftRow?.id)));
+        .where(eq(schema.actionLog.targetId, String(draftRow?.id)))
+        .orderBy(schema.actionLog.id);
     };
 
     const jobs = () =>
@@ -313,6 +370,7 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
       botReply,
       startBot,
       modalSubmit,
+      slash,
       schedulePost,
       row,
       approvals,
@@ -698,5 +756,104 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
     expect((await row())?.status).toBe("publishing");
 
     expect(await recoverStuckPosts(database.db, new Date())).toEqual([]);
+  });
+
+  test("/scheduled list shows each pending post with its Central time, soonest first", async () => {
+    const later = await setup();
+    const sooner = await setup();
+    const at20 = minutesAhead(20);
+    const at5 = minutesAhead(5);
+    await later.schedulePost(at20.text);
+    await sooner.schedulePost(at5.text);
+    const laterId = (await later.row())?.id;
+    const soonerId = (await sooner.row())?.id;
+
+    expect(await sooner.slash("list")).toBe(
+      [
+        "Scheduled posts (Central time):",
+        `#${soonerId} · ${at5.text} · https://discord.com/channels/${GUILD}/${SCREENING_CHANNEL}/${sooner.draftId}`,
+        `#${laterId} · ${at20.text} · https://discord.com/channels/${GUILD}/${SCREENING_CHANNEL}/${later.draftId}`,
+      ].join("\n"),
+    );
+  });
+
+  test("/scheduled list says so when nothing is scheduled", async () => {
+    const { slash } = await setup();
+    expect(await slash("list")).toBe("No posts are scheduled.");
+  });
+
+  test("/scheduled cancel takes the post off the schedule, logs it, and it never goes out", async () => {
+    const {
+      bulletin,
+      logChannel,
+      botReply,
+      startBot,
+      schedulePost,
+      slash,
+      row,
+      approvals,
+      jobs,
+      run,
+    } = await setup();
+    const { text, runAt } = minutesAhead(5);
+    await schedulePost(text);
+    const id = (await row())?.id;
+    logChannel.send.mockClear();
+    botReply.edit.mockClear();
+
+    expect(await slash("cancel", id)).toBe(`Cancelled scheduled post #${id}.`);
+
+    expect((await row())?.status).toBe("pending");
+    expect(await jobs()).toEqual([]);
+    expect(await approvals()).toEqual([
+      { actorId: APPROVER, action: "announcement.approve" },
+      { actorId: APPROVER, action: "announcement.cancel" },
+    ]);
+    expect(logChannel.send).toHaveBeenCalledTimes(1);
+    const [[logged]] = logChannel.send.mock.calls as unknown as [
+      [{ embeds: { toJSON(): unknown }[] }],
+    ];
+    expect(logged.embeds[0]?.toJSON()).toMatchObject({
+      title: "🚫 Scheduled Announcement Cancelled",
+      description: `<@${APPROVER}> cancelled scheduled post #${id} by <@${AUTHOR}>.`,
+    });
+    expect(botReply.edit).toHaveBeenCalledTimes(1);
+
+    const { jobHandlers } = await startBot();
+    await run(jobHandlers, runAt);
+    expect(bulletin.send).not.toHaveBeenCalled();
+  });
+
+  test("/scheduled cancel with an unknown ID changes nothing", async () => {
+    const { logChannel, slash } = await setup();
+    expect(await slash("cancel", 999999)).toBe("No scheduled post has ID #999999.");
+    expect(logChannel.send).not.toHaveBeenCalled();
+  });
+
+  test("a cancelled draft can be scheduled again", async () => {
+    const { schedulePost, slash, row, jobs } = await setup();
+    await schedulePost(minutesAhead(5).text);
+    await slash("cancel", (await row())?.id);
+
+    const { text, runAt } = minutesAhead(30);
+    expect(await schedulePost(text)).toStartWith("Announcement scheduled");
+    expect(await jobs()).toEqual([{ kind: "announcement.post", runAt, status: "pending" }]);
+  });
+
+  test("/scheduled list stays under Discord's 2,000-character limit", async () => {
+    const first = await setup();
+    const { text } = minutesAhead(5);
+    for (let i = 0; i < 39; i++) {
+      await (await setup()).schedulePost(text);
+    }
+    await first.schedulePost(text);
+
+    const reply = await first.slash("list");
+
+    expect(reply.length).toBeLessThanOrEqual(2000);
+    expect(reply.split("\n")[0]).toBe("Scheduled posts (Central time):");
+    expect(reply).toMatch(/\n…and \d+ more\.$/);
+    const shown = reply.split("\n").filter((line) => line.startsWith("#")).length;
+    expect(reply).toEndWith(`…and ${40 - shown} more.`);
   });
 });
