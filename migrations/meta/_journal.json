@@ -43,6 +43,13 @@
       "when": 1797997019426,
       "tag": "0005_ai_off",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1798000769614,
+      "tag": "0006_paid_members",
+      "breakpoints": true
     }
   ]
 }

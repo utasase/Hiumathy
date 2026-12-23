@@ -7,7 +7,7 @@ import { loadConfig } from "../src/core/config.ts";
 import { runMigrations } from "../src/core/db.ts";
 import { createLogger } from "../src/core/logger.ts";
 import type { BotContext } from "../src/core/module.ts";
-import { actionLog, draftedAnnouncements, scheduledJobs } from "../src/core/schema.ts";
+import { actionLog, draftedAnnouncements, paidMembers, scheduledJobs } from "../src/core/schema.ts";
 
 import { createTestDatabase, hasTestDatabase, type TestDatabase } from "./helpers/test-database.ts";
 
@@ -133,6 +133,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
     await database.db.delete(actionLog);
     await database.db.delete(draftedAnnouncements);
     await database.db.delete(scheduledJobs);
+    await database.db.delete(paidMembers);
   });
 
   test("deletes drafts published a year ago or more and keeps the rest", async () => {
@@ -161,7 +162,12 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
 
     const deleted = await deleteExpiredData(database.db, NOW, BOT_ID);
 
-    expect(deleted).toEqual({ publishedDrafts: 0, actionLogEntries: 2, unpublishedDrafts: 0 });
+    expect(deleted).toEqual({
+      publishedDrafts: 0,
+      actionLogEntries: 2,
+      unpublishedDrafts: 0,
+      paidMemberRows: 0,
+    });
     expect(await remainingActionTargets()).toEqual(["364-days", "yesterday"]);
   });
 
@@ -175,7 +181,12 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
       BOT_ID,
     );
 
-    expect(deleted).toEqual({ publishedDrafts: 0, actionLogEntries: 1, unpublishedDrafts: 0 });
+    expect(deleted).toEqual({
+      publishedDrafts: 0,
+      actionLogEntries: 1,
+      unpublishedDrafts: 0,
+      paidMemberRows: 0,
+    });
     expect(await remainingActionTargets()).toEqual(["feb-28-after-cutoff"]);
   });
 
@@ -192,7 +203,12 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
 
     const deleted = await deleteExpiredData(database.db, NOW, BOT_ID);
 
-    expect(deleted).toEqual({ publishedDrafts: 0, actionLogEntries: 0, unpublishedDrafts: 2 });
+    expect(deleted).toEqual({
+      publishedDrafts: 0,
+      actionLogEntries: 0,
+      unpublishedDrafts: 2,
+      paidMemberRows: 0,
+    });
     expect(await remainingDrafts()).toEqual([
       "draft-edited-recent-approval",
       "draft-never-published-a-day-short",
@@ -214,6 +230,50 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
     expect(await remainingDrafts()).toEqual(["draft-feb-28-after-cutoff"]);
   });
 
+  async function addPaidMember(schoolYear: string): Promise<void> {
+    await database.db.insert(paidMembers).values({
+      schoolYear,
+      emailHash: `fake-email-hash-${schoolYear}`,
+      mavIdHash: null,
+      name: `Member ${schoolYear}`,
+      membership: "year",
+      paidOn: null,
+      coversFrom: `${schoolYear.slice(0, 4)}-08-01`,
+      coversUntil: `${Number(schoolYear.slice(0, 4)) + 1}-07-31`,
+    });
+  }
+
+  async function remainingPaidMemberYears(): Promise<string[]> {
+    const rows = await database.db
+      .select({ schoolYear: paidMembers.schoolYear })
+      .from(paidMembers)
+      .orderBy(paidMembers.schoolYear);
+    return rows.map((row) => row.schoolYear);
+  }
+
+  test("deletes paid-member lists from before last school year and keeps the rest", async () => {
+    for (const year of ["2024-25", "2025-26", "2026-27"]) {
+      await addPaidMember(year);
+    }
+
+    const deleted = await deleteExpiredData(database.db, NOW, BOT_ID);
+
+    expect(deleted.paidMemberRows).toBe(1);
+    expect(await remainingPaidMemberYears()).toEqual(["2025-26", "2026-27"]);
+  });
+
+  test("a new school year starts on August 1 in Chicago", async () => {
+    await addPaidMember("2025-26");
+
+    // 23:00 on July 31 in Chicago, already August 1 in UTC.
+    await deleteExpiredData(database.db, new Date("2027-08-01T04:00:00.000Z"), BOT_ID);
+    expect(await remainingPaidMemberYears()).toEqual(["2025-26"]);
+
+    // 4:00 on August 1 in Chicago.
+    await deleteExpiredData(database.db, new Date("2027-08-01T09:00:00.000Z"), BOT_ID);
+    expect(await remainingPaidMemberYears()).toEqual([]);
+  });
+
   test("a cleanup run posts only the counts to the action log", async () => {
     await approve(await addDraft("published-a-year-ago", "published"), ONE_YEAR_AGO);
 
@@ -225,7 +285,8 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
       {
         content:
           "Data cleanup: deleted 1 published announcement draft and 1 action log entry " +
-          "older than 1 year, and 0 unpublished announcement drafts older than 1 month.",
+          "older than 1 year, 0 unpublished announcement drafts older than 1 month, " +
+          "and 0 paid-member rows from before last school year.",
         allowedMentions: { parse: [] },
       },
     ]);
@@ -269,7 +330,8 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
       {
         content:
           "Data cleanup: deleted 0 published announcement drafts and 0 action log entries " +
-          "older than 1 year, and 0 unpublished announcement drafts older than 1 month.",
+          "older than 1 year, 0 unpublished announcement drafts older than 1 month, " +
+          "and 0 paid-member rows from before last school year.",
         allowedMentions: { parse: [] },
       },
     ]);
