@@ -95,7 +95,7 @@ interface PostDetails {
   readonly approvedAt: number;
 }
 
-export interface ScheduledCommandContext {
+interface ScheduledCommandContext {
   readonly officerRoleId: string;
   readonly actionLogChannelId: string;
   readonly db: Database;
@@ -334,26 +334,24 @@ export async function postScheduledAnnouncement(
   }
 }
 
+// The drafts with these statuses, each with its scheduled post's job if it has one.
+async function draftsWithJobs(db: Database, statuses: DraftRow["status"][]) {
+  const drafts = await db
+    .select()
+    .from(draftedAnnouncements)
+    .where(inArray(draftedAnnouncements.status, statuses));
+  const keys = drafts.map((draft) => scheduledPostKey(draft.id));
+  const jobs = new Map((await findJobs(db, keys)).map((job) => [job.key, job]));
+  return drafts.map((draft) => ({ draft, job: jobs.get(scheduledPostKey(draft.id)) }));
+}
+
 // Run at startup, before the scheduler starts, so a job still `running` was cut off by the
 // restart. Puts back to pending every scheduled draft whose post will not run, and every draft cut
 // off while its scheduled post was going out.
 export async function recoverStuckPosts(db: Database, now: Date): Promise<StuckPost[]> {
-  const drafts = await db
-    .select()
-    .from(draftedAnnouncements)
-    .where(inArray(draftedAnnouncements.status, ["scheduled", "publishing"]));
-  const jobs = new Map(
-    (
-      await findJobs(
-        db,
-        drafts.map((draft) => scheduledPostKey(draft.id)),
-      )
-    ).map((job) => [job.key, job]),
-  );
-
   const soon = new Date(now.getTime() + RECOVERY_MARGIN_MS);
-  const stuck = drafts.flatMap((draft): StuckPost[] => {
-    const job = jobs.get(scheduledPostKey(draft.id));
+  const posts = await draftsWithJobs(db, ["scheduled", "publishing"]);
+  const stuck = posts.flatMap(({ draft, job }): StuckPost[] => {
     if (draft.status === "scheduled") {
       const willRun = job?.status === "pending" && !isTooLate(job.runAt, soon);
       return willRun ? [] : [{ draft, reason: "missed" }];
@@ -408,21 +406,10 @@ export async function reportStuckPosts(
 // Each line of `/scheduled list`: posts still to go out, soonest first, then any whose job will
 // not run, so none is hidden until startup puts it back to pending.
 async function scheduledPostLines(db: Database, guildId: string): Promise<string[]> {
-  const drafts = await db
-    .select()
-    .from(draftedAnnouncements)
-    .where(eq(draftedAnnouncements.status, "scheduled"));
-  const runAts = new Map(
-    (
-      await findJobs(
-        db,
-        drafts.map((draft) => scheduledPostKey(draft.id)),
-      )
-    )
-      .filter((job) => job.status === "pending")
-      .map((job) => [job.key, job.runAt]),
-  );
-  const posts = drafts.map((draft) => ({ draft, runAt: runAts.get(scheduledPostKey(draft.id)) }));
+  const posts = (await draftsWithJobs(db, ["scheduled"])).map(({ draft, job }) => ({
+    draft,
+    runAt: job?.status === "pending" ? job.runAt : undefined,
+  }));
   const sortKey = (runAt: Date | undefined): number => runAt?.getTime() ?? Number.POSITIVE_INFINITY;
   return posts
     .sort((a, b) => sortKey(a.runAt) - sortKey(b.runAt) || a.draft.id - b.draft.id)
@@ -439,7 +426,7 @@ function fitList(header: string, lines: readonly string[]): string {
   let length = header.length;
   for (const [index, line] of lines.entries()) {
     const remaining = lines.length - index - 1;
-    const more = remaining > 0 ? `\n…and ${lines.length - index} more.`.length : 0;
+    const more = remaining > 0 ? `\n…and ${remaining} more.`.length : 0;
     if (length + 1 + line.length + more > MAX_REPLY_LENGTH) {
       shown.push(`…and ${lines.length - index} more.`);
       return shown.join("\n");
