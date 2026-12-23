@@ -19,6 +19,12 @@ import {
   type RegisterContext,
   registerCommand,
 } from "./register_handlers.ts";
+import {
+  handleRegistryCommand,
+  REGISTRY_COMMAND_NAME,
+  registryCommand,
+  type UnlinkContext,
+} from "./unlink.ts";
 
 // How to reach SASE, sent to someone who isn't on the paid list. Officers keep it up to date.
 const CONTACT_PATH = fileURLToPath(new URL("./sase-contact.txt", import.meta.url));
@@ -71,11 +77,33 @@ async function registerSetup({ client, config, db, logger }: BotContext): Promis
   };
 }
 
+// Officers' /registry unlink needs only the paid-member role, not the email or sheet settings.
+function unlinkSetup({ client, config, db, logger }: BotContext): void {
+  if (!config.registry) {
+    return;
+  }
+  const context: UnlinkContext = {
+    db,
+    logger,
+    paidMemberRoleId: config.registry.paidMemberRoleId,
+    actionLogChannelId: config.channels.actionLog,
+    officerRoleId: config.roles.officers,
+  };
+  client.on(Events.InteractionCreate, (interaction) => {
+    // The handler catches and logs its own errors.
+    if (interaction.isChatInputCommand() && interaction.commandName === REGISTRY_COMMAND_NAME) {
+      void handleRegistryCommand(interaction, context);
+    }
+  });
+  registerGuildCommand(client, logger, registryCommand);
+}
+
 export const registryModule: BotModule = {
   name: "registry",
   async register(context) {
     context.logger.info("Registry module registered");
     const sync = await paidMembersSetup(context);
+    unlinkSetup(context);
     return { ...sync, ...(await registerSetup(context)) };
   },
 };

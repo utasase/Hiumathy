@@ -1,14 +1,15 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 
 import { runMigrations } from "../src/core/db.ts";
-import { registryLinks } from "../src/core/schema.ts";
+import { actionLog, registryLinks } from "../src/core/schema.ts";
 
-import { findLink, linkAccount } from "../src/registry/links.ts";
+import { findLink, linkAccount, unlinkAccount } from "../src/registry/links.ts";
 import { createTestDatabase, hasTestDatabase, type TestDatabase } from "./helpers/test-database.ts";
 
 const NOW = new Date("2026-10-19T14:00:00.000Z");
 const MEMBER = "200000000000000001";
 const OTHER_ACCOUNT = "200000000000000002";
+const OFFICER = "200000000000000003";
 const EMAIL_HASH = "fake-email-hash-1";
 
 describe.skipIf(!hasTestDatabase)("registry links (real Postgres)", () => {
@@ -25,6 +26,7 @@ describe.skipIf(!hasTestDatabase)("registry links (real Postgres)", () => {
 
   beforeEach(async () => {
     await database.db.delete(registryLinks);
+    await database.db.delete(actionLog);
   });
 
   test("links a Discord account to an email hash", async () => {
@@ -58,5 +60,29 @@ describe.skipIf(!hasTestDatabase)("registry links (real Postgres)", () => {
     ]);
 
     expect(results.map((result) => result.status).sort()).toEqual(["duplicate", "linked"]);
+  });
+
+  test("unlinking removes the link and is logged as the officer's action", async () => {
+    await linkAccount(database.db, MEMBER, EMAIL_HASH, NOW);
+
+    expect(await unlinkAccount(database.db, OFFICER, MEMBER)).toBe(true);
+    expect(await findLink(database.db, MEMBER)).toBeUndefined();
+    const logged = await database.db
+      .select({
+        actorId: actionLog.actorId,
+        action: actionLog.action,
+        targetId: actionLog.targetId,
+      })
+      .from(actionLog);
+    expect(logged).toEqual([{ actorId: OFFICER, action: "registry.unlink", targetId: MEMBER }]);
+    // The member can register again.
+    expect(await linkAccount(database.db, OTHER_ACCOUNT, EMAIL_HASH, NOW)).toEqual({
+      status: "linked",
+    });
+  });
+
+  test("unlinking an account with no link changes nothing and logs nothing", async () => {
+    expect(await unlinkAccount(database.db, OFFICER, MEMBER)).toBe(false);
+    expect(await database.db.select().from(actionLog)).toEqual([]);
   });
 });

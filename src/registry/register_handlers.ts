@@ -16,12 +16,18 @@ import {
 } from "discord.js";
 
 import { postAction, recordAction } from "../core/action_logger.ts";
-import type { Database } from "../core/db.ts";
-import { errorType, type Logger } from "../core/logger.ts";
+import { errorType } from "../core/logger.ts";
 import { memberRoleIds } from "../core/permissions.ts";
 import { chicagoDate } from "../core/scheduler.ts";
 
-import { answer, type Handler, notifyOfficers, safely } from "./interactions.ts";
+import {
+  answer,
+  fetchMember,
+  type Handler,
+  notifyOfficers,
+  type RegistryContext,
+  safely,
+} from "./interactions.ts";
 import {
   type DescribedOutcome,
   describeOutcome,
@@ -48,12 +54,8 @@ export const registerCommand = new SlashCommandBuilder()
   .setDescription(WHO_SHOULD_REGISTER)
   .setContexts(InteractionContextType.Guild);
 
-export interface RegisterContext {
-  readonly db: Database;
-  readonly logger: Logger;
+export interface RegisterContext extends RegistryContext {
   readonly settings: RegisterSettings;
-  readonly paidMemberRoleId: string;
-  readonly actionLogChannelId: string;
 }
 
 const NOT_YOURS: Reply = { content: "This button isn't for you. Run /register to start your own." };
@@ -79,7 +81,7 @@ async function giveRole(
   firstName: string | null,
 ): Promise<boolean> {
   try {
-    const member = await interaction.guild?.members.fetch(interaction.user.id);
+    const member = await fetchMember(interaction, interaction.user.id);
     if (!member) {
       throw new Error("not in the server");
     }
@@ -119,7 +121,7 @@ async function lapsedReply(
     };
   }
   try {
-    const member = await interaction.guild?.members.fetch(interaction.user.id);
+    const member = await fetchMember(interaction, interaction.user.id);
     if (!member) {
       throw new Error("not in the server");
     }

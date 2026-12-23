@@ -4,6 +4,7 @@
 import { SQL } from "bun";
 import { eq } from "drizzle-orm";
 
+import { recordAction } from "../core/action_logger.ts";
 import type { Database } from "../core/db.ts";
 import { registryLinks } from "../core/schema.ts";
 
@@ -70,4 +71,27 @@ export async function linkAccount(
     return { status: "duplicate", linkedTo: racedOwner };
   }
   return { status: "linked" };
+}
+
+// Whether there was a link to remove. A removal is logged as the officer's action.
+export async function unlinkAccount(
+  db: Database,
+  officerId: string,
+  discordUserId: string,
+): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    const removed = await tx
+      .delete(registryLinks)
+      .where(eq(registryLinks.discordUserId, discordUserId))
+      .returning({ discordUserId: registryLinks.discordUserId });
+    if (removed.length === 0) {
+      return false;
+    }
+    await recordAction(tx, {
+      actorId: officerId,
+      action: "registry.unlink",
+      targetId: discordUserId,
+    });
+    return true;
+  });
 }
