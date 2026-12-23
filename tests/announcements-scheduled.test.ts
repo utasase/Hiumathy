@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import type { Client, ModalSubmitInteraction } from "discord.js";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sql";
 
 import { registerEnabledModules } from "../src/core/bot.ts";
@@ -538,6 +538,98 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
 
     expect(bulletin.send).toHaveBeenCalledTimes(1);
     expect((await row())?.status).toBe("published");
+  });
+
+  test("a post that would be missed moments after startup counts as missed", async () => {
+    const { draftId, logChannel, botReply, nextCall, startBot, schedulePost, row } = await setup();
+    await schedulePost(minutesAhead(5).text);
+    // Still inside the 15-minute window, but too close to its end to count on the scheduler.
+    await dueMinutesAgo(12);
+
+    const { client } = await startBot();
+    const prompt = nextCall(botReply.edit);
+    const logged = nextCall(logChannel.send);
+    client.emit("clientReady", notInAGuild);
+
+    expect(approveButtonOf(await prompt)).toBe(`announcement:approve:${draftId}`);
+    expect(await logged).toMatchObject({ content: expect.stringContaining("was missed") });
+    expect((await row())?.status).toBe("pending");
+  });
+
+  test("a scheduled post that went out but could not be saved is reported at once, and at startup", async () => {
+    const { bulletin, logChannel, botReply, nextCall, startBot, schedulePost, row, run } =
+      await setup();
+    const { text, runAt } = minutesAhead(5);
+    await schedulePost(text);
+    const id = (await row())?.id;
+    await database.db.execute(
+      sql.raw(`
+        CREATE FUNCTION fail_publish() RETURNS trigger AS $$
+        BEGIN
+          IF NEW.status = 'published' THEN RAISE EXCEPTION 'save failed'; END IF;
+          RETURN NEW;
+        END $$ LANGUAGE plpgsql`),
+    );
+    await database.db.execute(
+      sql.raw(`CREATE TRIGGER fail_publish BEFORE UPDATE ON drafted_announcements
+        FOR EACH ROW EXECUTE FUNCTION fail_publish()`),
+    );
+    try {
+      const { jobHandlers } = await startBot();
+      logChannel.send.mockClear();
+      await run(jobHandlers, runAt);
+    } finally {
+      await database.db.execute(sql.raw("DROP TRIGGER fail_publish ON drafted_announcements"));
+      await database.db.execute(sql.raw("DROP FUNCTION fail_publish()"));
+    }
+
+    expect(bulletin.send).toHaveBeenCalledTimes(1);
+    expect(logChannel.send).toHaveBeenCalledWith({
+      content: `Scheduled post #${id} went out but couldn't be saved; don't approve it again.`,
+      allowedMentions: { parse: [] },
+    });
+    expect((await row())?.status).toBe("publishing");
+
+    const { client } = await startBot();
+    const prompt = nextCall(botReply.edit);
+    const logged = nextCall(logChannel.send);
+    client.emit("clientReady", notInAGuild);
+
+    await prompt;
+    expect(await logged).toEqual({
+      content: `Scheduled post #${id} went out but couldn't be saved; check it before approving it again.`,
+      allowedMentions: { parse: [] },
+    });
+    expect((await row())?.status).toBe("pending");
+  });
+
+  test("a post with no recorded approver names nobody as its approver", async () => {
+    const { logChannel, botReply, startBot, schedulePost, run } = await setup();
+    const { text, runAt } = minutesAhead(5);
+    await schedulePost(text);
+    await database.db.delete(schema.actionLog);
+    logChannel.send.mockClear();
+    botReply.edit.mockClear();
+
+    const { jobHandlers } = await startBot();
+    await run(jobHandlers, runAt);
+
+    const [[logged]] = logChannel.send.mock.calls as unknown as [
+      [{ embeds: { toJSON(): unknown }[] }],
+    ];
+    expect(logged.embeds[0]?.toJSON()).toMatchObject({
+      description: `<@${AUTHOR}>’s message was published.`,
+    });
+    const [[edited]] = botReply.edit.mock.calls as unknown as [
+      [{ embeds: { toJSON(): unknown }[] }],
+    ];
+    const embed = edited.embeds[0]?.toJSON() as { fields: { name: string }[] } | undefined;
+    expect(embed?.fields.map((field) => field.name)).toEqual([
+      "Announcement",
+      "Submitted By",
+      "Posted To",
+    ]);
+    expect(JSON.stringify(embed)).not.toContain("unknown");
   });
 
   test("a scheduled post interrupted while posting gets its Approve button back", async () => {

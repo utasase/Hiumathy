@@ -25,10 +25,10 @@ import {
 } from "../core/scheduler.ts";
 import { draftedAnnouncements, type JobDetails } from "../core/schema.ts";
 
+import { buildStatusEmbed } from "./builders.ts";
 import {
   alreadyHandledReply,
   authorizeOfficer,
-  buildStatusEmbed,
   byDraft,
   type DraftRow,
   lastApproverId,
@@ -51,6 +51,9 @@ const WHEN_INPUT_ID = "when";
 const TIME_EXAMPLE = "2027-01-15 18:00";
 // About 6 months; it also keeps a scheduled draft well inside the data cleanup's year.
 const MAX_AHEAD_MS = 183 * 24 * 60 * 60_000;
+// The scheduler starts a little after startup recovery, so a post this close to being missed is
+// treated as missed already, rather than left for the scheduler to drop without a word.
+const RECOVERY_MARGIN_MS = 5 * 60_000;
 
 // One scheduled post per draft at a time, so a restart can never add it twice.
 export const scheduledPostKey = (draftRowId: number): string => `announcement:${draftRowId}`;
@@ -83,7 +86,7 @@ interface PostDetails {
 
 export interface StuckPost {
   readonly draft: DraftRow;
-  readonly reason: "missed" | "interrupted";
+  readonly reason: "missed" | "interrupted" | "unsaved";
 }
 
 // #endregion
@@ -307,7 +310,7 @@ export async function postScheduledAnnouncement(
       draft,
       draftMessage,
       channelId: bulletinChannelId,
-      approverId: (await lastApproverId(db, draft.id)) ?? client.user?.id ?? "unknown",
+      approverId: await lastApproverId(db, draft.id),
       logApproval: false,
       prompt: draft.botMessageId ? { messages, id: draft.botMessageId } : undefined,
       signal,
@@ -318,7 +321,14 @@ export async function postScheduledAnnouncement(
     }
     posted = true;
   } catch (error) {
-    posted ||= error instanceof PostedButNotSavedError;
+    if (error instanceof PostedButNotSavedError) {
+      posted = true;
+      await settleFollowUps(logger, "Could not report an unsaved scheduled post", [
+        postAction(client, actionLogChannelId, {
+          content: `Scheduled post #${draft.id} went out but couldn't be saved; don't approve it again.`,
+        }),
+      ]);
+    }
     throw error;
   } finally {
     if (!posted) {
@@ -351,12 +361,15 @@ export async function recoverStuckPosts(db: Database, now: Date): Promise<StuckP
     ).map((job) => [job.key, job]),
   );
 
+  const soon = new Date(now.getTime() + RECOVERY_MARGIN_MS);
   const stuck = drafts.flatMap((draft): StuckPost[] => {
     const job = jobs.get(scheduledPostKey(draft.id));
     if (draft.status === "scheduled") {
-      const willRun = job?.status === "pending" && !isTooLate(job.runAt, now);
+      const willRun = job?.status === "pending" && !isTooLate(job.runAt, soon);
       return willRun ? [] : [{ draft, reason: "missed" }];
     }
+    // A scheduled post fails while publishing only once it has gone out; see the job.
+    if (job?.status === "failed") return [{ draft, reason: "unsaved" }];
     return job?.status === "running" ? [{ draft, reason: "interrupted" }] : [];
   });
 
@@ -375,6 +388,16 @@ export async function recoverStuckPosts(db: Database, now: Date): Promise<StuckP
   return stuck;
 }
 
+const STUCK_REPORTS: Readonly<Record<StuckPost["reason"], (id: number) => string>> = {
+  missed: (id) =>
+    `Scheduled post #${id} was missed while the bot was offline; it needs approving again.`,
+  interrupted: (id) =>
+    `Scheduled post #${id} was interrupted while posting; ` +
+    "check whether it went out before approving it again.",
+  unsaved: (id) =>
+    `Scheduled post #${id} went out but couldn't be saved; check it before approving it again.`,
+};
+
 // Once Discord is ready: gives each stuck draft its Approve button back and tells the officers.
 export async function reportStuckPosts(
   client: Client,
@@ -387,13 +410,7 @@ export async function reportStuckPosts(
     "Could not report a stuck scheduled post",
     stuck.flatMap(({ draft, reason }) => [
       restorePendingPrompt(client, draft),
-      postAction(client, actionLogChannelId, {
-        content:
-          reason === "missed"
-            ? `Scheduled post #${draft.id} was missed while the bot was offline; it needs approving again.`
-            : `Scheduled post #${draft.id} was interrupted while posting; ` +
-              "check whether it went out before approving it again.",
-      }),
+      postAction(client, actionLogChannelId, { content: STUCK_REPORTS[reason](draft.id) }),
     ]),
   );
 }

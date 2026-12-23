@@ -17,8 +17,8 @@ import {
   handleSubmitDraftCommand,
   replyWithApprovalButton,
 } from "./approval.ts";
+import { APPROVAL_BUTTON_PREFIX } from "./builders.ts";
 import { submitDraftCommand } from "./command.ts";
-import { APPROVAL_BUTTON_PREFIX } from "./drafts.ts";
 import {
   handleScheduleButton,
   handleScheduleSubmit,
