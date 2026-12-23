@@ -41,7 +41,13 @@ export const scheduledJobs = pgTable(
   (table) => [index("scheduled_jobs_status_run_at_idx").on(table.status, table.runAt)],
 );
 
-export const draftStatus = pgEnum("draft_status", ["pending", "publishing", "published"]);
+// `scheduled`: approved to post at a set time by a pending `announcement.post` job.
+export const draftStatus = pgEnum("draft_status", [
+  "pending",
+  "scheduled",
+  "publishing",
+  "published",
+]);
 
 export const draftedAnnouncements = pgTable("drafted_announcements", {
   id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),

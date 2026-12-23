@@ -9,11 +9,12 @@ import {
   type Message,
   type MessageContextMenuCommandInteraction,
 } from "discord.js";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 
 import type { Database } from "../core/db.ts";
 import type { Logger } from "../core/logger.ts";
 import { isOfficer, memberRoleIds } from "../core/permissions.ts";
+import { unschedule } from "../core/scheduler.ts";
 import { draftedAnnouncements } from "../core/schema.ts";
 
 import { APPROVAL_BUTTON_PREFIX, buildApprovalRow, buildStatusEmbed } from "./builders.ts";
@@ -31,6 +32,7 @@ import {
   replyEphemeral,
   showPendingPrompt,
 } from "./drafts.ts";
+import { scheduledPostKey } from "./scheduled.ts";
 
 // #region Constants
 
@@ -138,12 +140,29 @@ export async function handleDraftEdited(
   }
 
   const [row] = await db.select().from(draftedAnnouncements).where(byDraft(draft.id));
-  if (row?.status !== "published" || !row.botMessageId) return false;
+  if ((row?.status !== "published" && row?.status !== "scheduled") || !row.botMessageId) {
+    return false;
+  }
 
   const prompt = await draft.channel.messages.fetch({ message: row.botMessageId, force: true });
   if (editedTimestamp <= (prompt.editedTimestamp ?? prompt.createdTimestamp)) return false;
 
-  await db.update(draftedAnnouncements).set({ status: "pending" }).where(byDraft(draft.id));
+  // An edit withdraws the approval, so a scheduled post of the old text must not go out.
+  const reset = await db.transaction(async (tx) => {
+    const [updated] = await tx
+      .update(draftedAnnouncements)
+      .set({ status: "pending" })
+      .where(
+        and(byDraft(draft.id), inArray(draftedAnnouncements.status, ["published", "scheduled"])),
+      )
+      .returning({ id: draftedAnnouncements.id });
+    if (updated && row.status === "scheduled") {
+      await unschedule(tx, scheduledPostKey(row.id));
+    }
+    return updated !== undefined;
+  });
+  if (!reset) return false;
+
   await showPendingPrompt(prompt, row);
   return true;
 }

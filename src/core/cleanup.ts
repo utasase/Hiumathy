@@ -70,6 +70,7 @@ export async function deleteExpiredData(
       .returning({ id: draftedAnnouncements.id });
     // A pending draft was never published or was edited after publishing; its newest activity
     // is its creation or its latest approval. `publishing` drafts are reset at startup instead.
+    // `scheduled` drafts are kept until their post goes out or an edit returns them to pending.
     const approvedSinceMonthCutoff = tx
       .select({ draftId: actionLog.targetId })
       .from(actionLog)
