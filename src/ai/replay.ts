@@ -1,22 +1,32 @@
-// Local persona tuning (#11): reads past conversations from an export folder and picks the
-// moments to replay through the model. It never connects to Discord and never writes files.
+// Local persona tuning (#11): replays past conversations from an export folder through the
+// model and prints the answers. It never connects to Discord and never writes files.
+//
+//   bun run src/ai/replay.ts <export folder> --channels <name or id>[,...]
 
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { parseArgs } from "node:util";
+
+import { loadLlmConfig } from "../core/config.ts";
+import { createLogger } from "../core/logger.ts";
 
 import {
+  buildModelRequest,
   type ChatAttachment,
   type ChatMessage,
   type DisplayNames,
   type MessageFetcher,
   RECENT_MESSAGE_LIMIT,
+  sanitizeChatText,
 } from "./context.ts";
-import { isRecord } from "./model-client.ts";
+import { createModelClient, isRecord, type ModelClient, type ModelResult } from "./model-client.ts";
+import { loadSystemPrompt } from "./persona.ts";
 
 const MOMENT_COUNT = 20;
 
 const CHAT_MESSAGE_TYPES = new Set(["Default", "Reply"]);
 const IMAGE_FILE = /\.(png|jpe?g|gif|webp)$/i;
+const USAGE = "Usage: bun run src/ai/replay.ts <export folder> --channels <name or id>[,...]";
 
 export interface ExportChannel {
   readonly id: string;
@@ -181,4 +191,148 @@ export function pickMoments(channels: readonly ExportChannel[], limit = MOMENT_C
       }),
     )
     .sort((a, b) => a.question.createdAt - b.question.createdAt);
+}
+
+interface ReplayOptions {
+  readonly moments: readonly Moment[];
+  readonly names: DisplayNames;
+  readonly system: string;
+  readonly model: ModelClient;
+  readonly write: (line: string) => void;
+  readonly now?: () => number;
+}
+
+function describeAnswer(result: Exclude<ModelResult, { kind: "paused" }>): string {
+  return result.kind === "reply" ? `Answer: ${result.text}` : `Answer (offline): ${result.text}`;
+}
+
+export async function replay(options: ReplayOptions): Promise<void> {
+  const { moments, names, system, model, write } = options;
+  const now = options.now ?? (() => performance.now());
+  for (const [index, { channelName, question, recent, fetchMessage }] of moments.entries()) {
+    const request = await buildModelRequest({ question, recent, fetchMessage, names, system });
+    write(
+      `[${index + 1}/${moments.length}] #${channelName} ${question.authorName}: ${sanitizeChatText(question.text)}`,
+    );
+    const startedAt = now();
+    const result = await model.ask(request);
+    if (result.kind === "paused") {
+      write(
+        "Stopped: the model is backing off after repeated failures. Try again in a few minutes.",
+      );
+      return;
+    }
+    write(describeAnswer(result));
+    write(`Time: ${Math.round(now() - startedAt)} ms`);
+    write("");
+  }
+}
+
+interface ReplayDependencies {
+  readonly write: (line: string) => void;
+  readonly createModel: () => ModelClient;
+  readonly loadSystemPrompt: () => Promise<string>;
+}
+
+function readArgs(args: readonly string[]): { folder?: string; channels?: string[] } | null {
+  let parsed: { positionals: string[]; values: { channels?: string } };
+  try {
+    parsed = parseArgs({
+      args: [...args],
+      options: { channels: { type: "string" } },
+      allowPositionals: true,
+    });
+  } catch {
+    return null;
+  }
+  const { positionals, values } = parsed;
+  if (positionals.length > 1) return null;
+  const channels = values.channels
+    ?.split(",")
+    .map((name) => name.trim().replace(/^#/, ""))
+    .filter((name) => name !== "");
+  return { folder: positionals[0], channels };
+}
+
+function describeChannel(channel: ExportChannel): string {
+  const category = channel.category === undefined ? "" : ` in ${channel.category}`;
+  return `#${channel.name}${category} (${channel.id})`;
+}
+
+function isMissingFile(err: unknown): boolean {
+  return isRecord(err) && err.code === "ENOENT";
+}
+
+/**
+ * The private-channel rule (AGENTS.md) cannot be checked from an export, so the person running
+ * the replay names the public channels to send; nothing is sent until they do.
+ */
+export async function runReplay(
+  args: readonly string[],
+  deps: ReplayDependencies,
+): Promise<number> {
+  const { write } = deps;
+  const parsed = readArgs(args);
+  if (parsed === null || parsed.folder === undefined) {
+    write(USAGE);
+    return 1;
+  }
+  const { folder, channels: wanted } = parsed;
+  let channels: ExportChannel[];
+  try {
+    channels = await readExportFolder(folder);
+  } catch (err) {
+    if (!isMissingFile(err)) throw err;
+    write(USAGE);
+    write(`Export folder not found: ${folder}`);
+    return 1;
+  }
+  if (wanted === undefined || wanted.length === 0) {
+    const found = channels.map(describeChannel).join(", ");
+    write(`Channels in this export: ${found}`);
+    write(
+      "Name the public channels to send with --channels <name or id>[,...]. Never send private or staff channels.",
+    );
+    return 1;
+  }
+  const selected: ExportChannel[] = [];
+  for (const name of wanted) {
+    const byId = channels.find((candidate) => candidate.id === name);
+    // Names are not unique: a staff category can hold its own "general".
+    const matches = byId === undefined ? channels.filter((c) => c.name === name) : [byId];
+    const [channel] = matches;
+    if (channel === undefined) {
+      write(`No channel named ${name} in this export.`);
+      return 1;
+    }
+    if (matches.length > 1) {
+      write(`More than one channel is named ${name}. Pick one by ID with --channels:`);
+      for (const match of matches) write(`  ${describeChannel(match)}`);
+      return 1;
+    }
+    if (!selected.includes(channel)) selected.push(channel);
+  }
+
+  const model = deps.createModel();
+  const system = await deps.loadSystemPrompt();
+  write(`Sending these channels to the model: ${selected.map(describeChannel).join(", ")}`);
+  write("");
+  await replay({
+    moments: pickMoments(selected),
+    names: displayNames(channels, selected),
+    system,
+    model,
+    write,
+  });
+  return 0;
+}
+
+if (import.meta.main) {
+  const exitCode = await runReplay(process.argv.slice(2), {
+    write: (line) => console.log(line),
+    createModel: () =>
+      createModelClient({ llm: loadLlmConfig(process.env), logger: createLogger("replay") }),
+    loadSystemPrompt,
+  });
+  process.exit(exitCode);
 }
