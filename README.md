@@ -24,6 +24,10 @@ Discord bot for UTA SASE, built with TypeScript, Bun, and `discord.js`.
    bun start
    ```
 
+## /register
+
+Optional: everyone gets `members` on joining, and SASE paid members can run `/register` to get the paid-member role. It is on only when `PAID_MEMBER_ROLE_ID`, the Brevo settings and the paid-member settings are all set. Members type the email they paid dues with, and the bot emails a code only if that email is on the paid list. Officers keep `src/registry/sase-contact.txt` up to date: it is emailed to people who aren't on the list. It starts with placeholders, and the bot logs a warning at startup until they are replaced. The bot needs **Manage Roles** and **Manage Nicknames**, with its role above the paid-member role.
+
 ## Checks
 
 ```bash

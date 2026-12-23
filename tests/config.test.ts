@@ -232,6 +232,23 @@ describe("loadConfig", () => {
     });
   });
 
+  describe("registry settings", () => {
+    test("loads the paid-member role when it is set", () => {
+      const config = loadConfig(makeValidEnv({ PAID_MEMBER_ROLE_ID: "100000000000000030" }));
+      expect(config.registry).toEqual({ paidMemberRoleId: "100000000000000030" });
+    });
+
+    test("turns /register off, without an error, when it is not set", () => {
+      expect(loadConfig(makeValidEnv()).registry).toBeUndefined();
+    });
+
+    test("rejects a paid-member role that is not a Discord ID", () => {
+      expect(() => loadConfig(makeValidEnv({ PAID_MEMBER_ROLE_ID: "paid" }))).toThrow(
+        "PAID_MEMBER_ROLE_ID must be a numeric Discord ID (17-20 digits)",
+      );
+    });
+  });
+
   describe("email sender settings", () => {
     const emailEnv = { BREVO_API_KEY: "fake-brevo-key", EMAIL_SENDER_ADDRESS: "bot@example.org" };
 

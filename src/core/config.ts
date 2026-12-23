@@ -37,6 +37,12 @@ export interface EmailConfig {
   readonly senderAddress: string;
 }
 
+// /register (#19). It also needs the paid-member and email settings.
+export interface RegistryConfig {
+  // Given by /register. Separate from `members`, which everyone gets on joining.
+  readonly paidMemberRoleId: string;
+}
+
 export interface BotConfig {
   readonly token: string;
   readonly databaseUrl: string;
@@ -63,6 +69,8 @@ export interface BotConfig {
   readonly paidMembers?: PaidMembersConfig;
   // Unset when none of its variables are; nothing can be emailed then.
   readonly email?: EmailConfig;
+  // Unset when PAID_MEMBER_ROLE_ID is; /register is off then.
+  readonly registry?: RegistryConfig;
 }
 
 export class ConfigError extends Error {
@@ -305,6 +313,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const enabledModules = parseEnabledModules(env.ENABLED_MODULES, issues);
   const paidMembers = parsePaidMembers(env, issues);
   const email = parseEmail(env, issues);
+  const paidMemberRoleId = env.PAID_MEMBER_ROLE_ID?.trim()
+    ? readSnowflake(env, "PAID_MEMBER_ROLE_ID", issues)
+    : undefined;
 
   if (issues.length > 0) {
     throw new ConfigError(issues);
@@ -334,5 +345,6 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     enabledModules,
     ...(paidMembers !== undefined ? { paidMembers } : {}),
     ...(email !== undefined ? { email } : {}),
+    ...(paidMemberRoleId !== undefined ? { registry: { paidMemberRoleId } } : {}),
   };
 }

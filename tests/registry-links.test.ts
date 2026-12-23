@@ -29,20 +29,16 @@ describe.skipIf(!hasTestDatabase)("registry links (real Postgres)", () => {
 
   test("links a Discord account to an email hash", async () => {
     expect(await linkAccount(database.db, MEMBER, EMAIL_HASH, NOW)).toEqual({ status: "linked" });
-    expect(await findLink(database.db, MEMBER)).toEqual({ linkedAt: NOW });
+    expect(await findLink(database.db, MEMBER)).toEqual({ emailHash: EMAIL_HASH, linkedAt: NOW });
     expect(await findLink(database.db, OTHER_ACCOUNT)).toBeUndefined();
   });
 
-  test("an account that is already linked stays as it is", async () => {
-    await linkAccount(database.db, MEMBER, EMAIL_HASH, NOW);
+  test("linking an already linked account again replaces its old email", async () => {
+    await linkAccount(database.db, MEMBER, "fake-old-email-hash", NOW);
+    const later = new Date(NOW.getTime() + 60_000);
 
-    expect(await linkAccount(database.db, MEMBER, "fake-email-hash-2", NOW)).toEqual({
-      status: "already_linked",
-    });
-    const rows = await database.db
-      .select({ emailHash: registryLinks.emailHash })
-      .from(registryLinks);
-    expect(rows).toEqual([{ emailHash: EMAIL_HASH }]);
+    expect(await linkAccount(database.db, MEMBER, EMAIL_HASH, later)).toEqual({ status: "linked" });
+    expect(await findLink(database.db, MEMBER)).toEqual({ emailHash: EMAIL_HASH, linkedAt: later });
   });
 
   test("a second account for the same member is refused and names the first", async () => {

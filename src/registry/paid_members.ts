@@ -1,7 +1,7 @@
 // The paid-member list (#18): read daily from this school year's Google Sheet, stored with emails
 // and MavIDs only as keyed hashes, and looked up by /register (#19).
 
-import { and, eq, gte, lte } from "drizzle-orm";
+import { and, asc, eq, gte, lte } from "drizzle-orm";
 
 import { count, postAction, recordAction } from "../core/action_logger.ts";
 import type { PaidMembersConfig } from "../core/config.ts";
@@ -191,13 +191,30 @@ export function parsePaidMemberSheet(
   return { entries, undatedSemesterRows, rowsWithoutId, outsideSchoolYearRows };
 }
 
-function hashMemberId(key: CryptoKey, identifier: MemberIdentifier): Promise<string> {
+export function hashMemberId(key: CryptoKey, identifier: MemberIdentifier): Promise<string> {
   // Prefixed so an email and a MavID never hash alike.
   const value =
     "email" in identifier
       ? `email:${identifier.email.trim().toLowerCase()}`
       : `mavid:${identifier.mavId.trim()}`;
   return keyedHash(key, value);
+}
+
+async function paidOn(
+  db: Database,
+  column: typeof paidMembers.emailHash | typeof paidMembers.mavIdHash,
+  hash: string,
+  on: Date,
+): Promise<boolean> {
+  const day = chicagoDate(on);
+  const [row] = await db
+    .select({ id: paidMembers.id })
+    .from(paidMembers)
+    .where(
+      and(eq(column, hash), lte(paidMembers.coversFrom, day), gte(paidMembers.coversUntil, day)),
+    )
+    .limit(1);
+  return row !== undefined;
 }
 
 // Whether the person had paid on `on`'s date in Chicago, by email or MavID.
@@ -209,15 +226,32 @@ export async function isPaidMember(
 ): Promise<boolean> {
   const hash = await hashMemberId(await importHashKey(hashKey), identifier);
   const column = "email" in identifier ? paidMembers.emailHash : paidMembers.mavIdHash;
-  const day = chicagoDate(on);
+  return paidOn(db, column, hash, on);
+}
+
+// The same, for an email already hashed with `hashMemberId`.
+export function isPaidEmailHash(db: Database, emailHash: string, on: Date): Promise<boolean> {
+  return paidOn(db, paidMembers.emailHash, emailHash, on);
+}
+
+// Discord's longest nickname.
+const MAX_NICKNAME_LENGTH = 32;
+
+// The first word of the member's name on the school year's list, for their nickname. The lowest
+// row ID wins if the sheet lists the email twice.
+export async function paidMemberFirstName(
+  db: Database,
+  emailHash: string,
+  schoolYear: string,
+): Promise<string | null> {
   const [row] = await db
-    .select({ id: paidMembers.id })
+    .select({ name: paidMembers.name })
     .from(paidMembers)
-    .where(
-      and(eq(column, hash), lte(paidMembers.coversFrom, day), gte(paidMembers.coversUntil, day)),
-    )
+    .where(and(eq(paidMembers.emailHash, emailHash), eq(paidMembers.schoolYear, schoolYear)))
+    .orderBy(asc(paidMembers.id))
     .limit(1);
-  return row !== undefined;
+  const first = row?.name.trim().split(/\s+/)[0];
+  return first ? first.slice(0, MAX_NICKNAME_LENGTH) : null;
 }
 
 interface SavedCounts {
