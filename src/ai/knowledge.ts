@@ -7,6 +7,7 @@ import { chicagoDate, nextChicagoTime, type OneOffJob, schedule } from "../core/
 
 import { sanitizeChatText } from "./context.ts";
 import { type ChannelRead, readChannel } from "./knowledge-source.ts";
+import { collectLinks } from "./links.ts";
 import { readPromptFile } from "./prompt-file.ts";
 
 const REFRESH_JOB = "sase-knowledge";
@@ -19,9 +20,6 @@ const START_MARKER = "<<<SASE KNOWLEDGE START>>>";
 const END_MARKER = "<<<SASE KNOWLEDGE END>>>";
 const POSTS_HEADING = "Recent posts, newest first:";
 const FACTS_PATH = fileURLToPath(new URL("./sase-facts.md", import.meta.url));
-
-export const LINK_PATTERN = /https?:\/\/[^\s<>"'`]+/g;
-const TRAILING_MARKUP = /[*_~|.,;:!?]$/;
 
 export interface KnowledgePost {
   readonly channelName: string;
@@ -39,34 +37,6 @@ export interface SaseKnowledge {
 
 export async function loadSaseFacts(): Promise<string> {
   return readPromptFile(FACTS_PATH);
-}
-
-function count(text: string, char: string): number {
-  return text.split(char).length - 1;
-}
-
-// A `)` the URL itself opened, as in `wiki/A_(b)`, is part of it.
-function hasUnmatchedCloseParen(link: string): boolean {
-  return link.endsWith(")") && count(link, ")") > count(link, "(");
-}
-
-// Strips markdown and punctuation that end a sentence.
-export function trimLink(link: string): string {
-  let trimmed = link;
-  while (TRAILING_MARKUP.test(trimmed) || hasUnmatchedCloseParen(trimmed)) {
-    trimmed = trimmed.slice(0, -1);
-  }
-  return trimmed;
-}
-
-function collectLinks(texts: readonly string[]): string[] {
-  const links = new Set<string>();
-  for (const text of texts) {
-    for (const match of text.matchAll(LINK_PATTERN)) {
-      links.add(trimLink(match[0]));
-    }
-  }
-  return [...links];
 }
 
 function formatPost(post: KnowledgePost): string {
