@@ -806,7 +806,7 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
       [
         "Scheduled posts (Central time):",
         `#${(await waiting.row())?.id} · ${at20.text} · https://discord.com/channels/${GUILD}/${SCREENING_CHANNEL}/${waiting.draftId}`,
-        `#${missedId} · missed – needs approving again · https://discord.com/channels/${GUILD}/${SCREENING_CHANNEL}/${missed.draftId}`,
+        `#${missedId} · missed – cancel it to approve again · https://discord.com/channels/${GUILD}/${SCREENING_CHANNEL}/${missed.draftId}`,
       ].join("\n"),
     );
   });
