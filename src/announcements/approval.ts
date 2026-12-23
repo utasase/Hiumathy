@@ -6,7 +6,6 @@ import {
   ChannelSelectMenuBuilder,
   type ChannelSelectMenuInteraction,
   ChannelType,
-  EmbedBuilder,
   type Message,
   type MessageContextMenuCommandInteraction,
   MessageFlags,
@@ -20,19 +19,21 @@ import type { Logger } from "../core/logger.ts";
 import { isCredited, isOfficer, memberRoleIds } from "../core/permissions.ts";
 import { actionLog, draftedAnnouncements } from "../core/schema.ts";
 
+import {
+  APPROVAL_BUTTON_PREFIX,
+  buildApprovalRow,
+  buildPublishedLogEmbed,
+  buildStatusEmbed,
+} from "./builders.ts";
 import { SUBMIT_DRAFT_COMMAND_NAME } from "./command.ts";
 
 // #region Constants
 
-export const APPROVAL_BUTTON_PREFIX = "announcement:approve:";
 export const CHANNEL_SELECT_PREFIX = "announcement:select-channel:";
 export const CONFIRM_BUTTON_PREFIX = "announcement:confirm:";
 export const CANCEL_BUTTON_PREFIX = "announcement:cancel:";
 
 const DISCORD_ID_PATTERN = /^\d{17,20}$/;
-
-const PUBLISHED_TITLE = "✅ Announcement Published";
-const draftFooter = (draftId: string): string => `Draft ID: ${draftId}`;
 
 // Block pings to broad or privileged roles.
 const BLOCKED_ROLE_TAGS = new Set(["@everyone", "admin", "officers"]);
@@ -48,27 +49,9 @@ const MESSAGES = {
 
 // #region Types
 
-interface PublishedDetails {
-  authorId: string;
-  approverId: string;
-  targetChannelId: string;
-  messageUrl: string;
-}
-
 type OfficerInteraction = ButtonInteraction | ChannelSelectMenuInteraction;
 
 type IdTuples = { 1: [string]; 2: [string, string]; 3: [string, string, string] };
-
-type DraftStatus =
-  | { state: "pending"; draftId: string; authorId: string; announcementUrl?: string | undefined }
-  | {
-      state: "published";
-      draftId: string;
-      authorId: string;
-      approverId: string;
-      targetChannelId: string;
-      announcementUrl: string;
-    };
 
 // #endregion
 
@@ -174,62 +157,6 @@ export function prepareAnnouncement(
 // #endregion
 
 // #region Component builders
-
-function buildStatusEmbed(status: DraftStatus): EmbedBuilder {
-  const embed = new EmbedBuilder().setFooter({ text: draftFooter(status.draftId) }).setTimestamp();
-
-  if (status.announcementUrl) {
-    embed.addFields({
-      name: "Announcement",
-      value: `[Jump to announcement](${status.announcementUrl})`,
-    });
-  }
-
-  if (status.state === "pending") {
-    return embed
-      .setColor(0xf1c40f)
-      .setTitle("⏳ Announcement Draft Pending Review")
-      .setDescription(
-        "Review the message above. Approving will let you choose a destination channel to publish it.",
-      )
-      .addFields(
-        { name: "Submitted By", value: `<@${status.authorId}>`, inline: true },
-        { name: "Status", value: "Pending Review", inline: true },
-      );
-  }
-
-  return embed
-    .setColor(0x2ecc71)
-    .setTitle(PUBLISHED_TITLE)
-    .addFields(
-      { name: "Submitted By", value: `<@${status.authorId}>`, inline: true },
-      { name: "Approved By", value: `<@${status.approverId}>`, inline: true },
-      { name: "Posted To", value: `<#${status.targetChannelId}>`, inline: true },
-    );
-}
-
-function buildPublishedLogEmbed(details: PublishedDetails): EmbedBuilder {
-  const { authorId, approverId, targetChannelId, messageUrl } = details;
-
-  return new EmbedBuilder()
-    .setColor(0x2ecc71)
-    .setTitle("📢 Announcement Published")
-    .setDescription(`<@${authorId}>’s message was approved by <@${approverId}>.`)
-    .addFields(
-      { name: "Channel", value: `<#${targetChannelId}>`, inline: true },
-      { name: "Message", value: `[Jump to announcement](${messageUrl})`, inline: true },
-    )
-    .setTimestamp();
-}
-
-function buildApprovalRow(draftMessageId: string): ActionRowBuilder<ButtonBuilder> {
-  const button = new ButtonBuilder()
-    .setCustomId(`${APPROVAL_BUTTON_PREFIX}${draftMessageId}`)
-    .setLabel("Approve")
-    .setStyle(ButtonStyle.Primary);
-
-  return new ActionRowBuilder<ButtonBuilder>().addComponents(button);
-}
 
 function buildChannelSelectRow(
   draftMessageId: string,
