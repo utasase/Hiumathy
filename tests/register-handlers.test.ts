@@ -36,7 +36,9 @@ import { importHashKey } from "../src/registry/keyed_hash.ts";
 import { linkAccount } from "../src/registry/links.ts";
 import { hashMemberId } from "../src/registry/paid_members.ts";
 import {
+  handleCodeForm,
   handleEmailForm,
+  handleEnterCodeButton,
   handleRegisterCommand,
   handleStartButton,
   type RegisterContext,
@@ -87,6 +89,7 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
       add: Mock<(id: string) => Promise<void>>;
       remove: Mock<(id: string) => Promise<void>>;
     };
+    setNickname: Mock<(name: string) => Promise<void>>;
   };
 
   function context(db: Database = database.db): RegisterContext {
@@ -169,6 +172,12 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
     return fake;
   }
 
+  async function submitCode(code: string, userId = MEMBER): Promise<Fake> {
+    const fake = interaction(userId, `registry:code-form:${userId}`, { code });
+    await handleCodeForm(fake as unknown as ModalSubmitInteraction, context());
+    return fake;
+  }
+
   async function paidHash(): Promise<string> {
     return hashMemberId(await importHashKey(HASH_KEY), { email: PAID_EMAIL });
   }
@@ -180,6 +189,18 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
       "fake-lapsed-email-hash",
       new Date("2025-10-19T14:00:00.000Z"),
     );
+  }
+
+  function sentCode(): string {
+    const code = /\b(\d{6})\b/.exec(emails.at(-1) ?? "")?.[1];
+    if (!code) {
+      throw new Error("no code in the latest email");
+    }
+    return code;
+  }
+
+  function wrongCode(): string {
+    return sentCode() === "000000" ? "111111" : "000000";
   }
 
   beforeAll(async () => {
@@ -216,7 +237,10 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
     emails = [];
     posted = [];
     logs = [];
-    member = { roles: { add: mock(async () => {}), remove: mock(async () => {}) } };
+    member = {
+      roles: { add: mock(async () => {}), remove: mock(async () => {}) },
+      setNickname: mock(async () => {}),
+    };
     fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
       _input: string | URL | Request,
       init?: RequestInit,
@@ -377,6 +401,84 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
     expect(lastReply(await submitEmail("alex")).content).toBe(
       "That doesn't look like an email address. Use the email you paid SASE dues with.",
     );
+  });
+
+  test("Enter code opens a form for the 6-digit code", async () => {
+    const fake = interaction(MEMBER, `${CODE_BUTTON_PREFIX}${MEMBER}`);
+    await handleEnterCodeButton(fake as unknown as ButtonInteraction, context());
+
+    expect(shownModal(fake)).toMatchObject({
+      custom_id: `registry:code-form:${MEMBER}`,
+      components: [{ components: [{ custom_id: "code", min_length: 6, max_length: 6 }] }],
+    });
+  });
+
+  test("the right code gives the paid-member role and sets the nickname", async () => {
+    await submitEmail(PAID_EMAIL);
+    const fake = await submitCode(sentCode());
+
+    expect(member.roles.add).toHaveBeenCalledTimes(1);
+    expect(member.roles.add).toHaveBeenCalledWith(PAID_ROLE);
+    expect(member.setNickname).toHaveBeenCalledWith("Alex");
+    expect(lastReply(fake).content).toBe(
+      "You're registered! You now have the SASE paid-member role.",
+    );
+  });
+
+  test("a role that can't be given after the code sends the member to Get help", async () => {
+    member.roles.add.mockImplementation(async () => {
+      throw new Error("Missing Permissions");
+    });
+    await submitEmail(PAID_EMAIL);
+    const fake = await submitCode(sentCode());
+
+    expect(lastReply(fake).content).toBe(
+      "You're registered, but I couldn't give you the paid-member role. Press Get help.",
+    );
+  });
+
+  test("a wrong code says how many tries are left", async () => {
+    await submitEmail(PAID_EMAIL);
+    const fake = await submitCode(wrongCode());
+
+    expect(lastReply(fake).content).toBe("That code isn't right, 4 tries left.");
+    expect(member.roles.add).not.toHaveBeenCalled();
+  });
+
+  test("the fifth wrong code tells the member what to do and posts to the action log", async () => {
+    await submitEmail(PAID_EMAIL);
+    const wrong = wrongCode();
+    let fake = await submitCode(wrong);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      fake = await submitCode(wrong);
+    }
+
+    expect(lastReply(fake).content).toBe(
+      "Too many wrong codes. Run /register to get a new code, or press Get help to reach an officer.",
+    );
+    expect(posted).toEqual([
+      { content: `<@${MEMBER}> entered 5 wrong /register codes.`, allowedMentions: { parse: [] } },
+    ]);
+  });
+
+  test("a duplicate account is refused and flagged to officers", async () => {
+    await submitEmail(PAID_EMAIL, OTHER_ACCOUNT);
+    await submitCode(sentCode(), OTHER_ACCOUNT);
+    member.roles.add.mockClear();
+
+    await submitEmail(PAID_EMAIL, MEMBER);
+    const fake = await submitCode(sentCode(), MEMBER);
+
+    expect(lastReply(fake).content).toBe(
+      "That email is already registered to another Discord account. An officer has been told.",
+    );
+    expect(member.roles.add).not.toHaveBeenCalled();
+    expect(posted).toEqual([
+      {
+        content: `<@${MEMBER}> verified an email already registered to <@${OTHER_ACCOUNT}>.`,
+        allowedMentions: { parse: [] },
+      },
+    ]);
   });
 
   test("the first code email over the daily limit is posted to the action log", async () => {
