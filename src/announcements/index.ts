@@ -6,7 +6,6 @@ import type { BotModule } from "../core/module.ts";
 import { draftedAnnouncements } from "../core/schema.ts";
 
 import {
-  APPROVAL_BUTTON_PREFIX,
   CANCEL_BUTTON_PREFIX,
   CHANNEL_SELECT_PREFIX,
   CONFIRM_BUTTON_PREFIX,
@@ -18,6 +17,7 @@ import {
   handleSubmitDraftCommand,
   replyWithApprovalButton,
 } from "./approval.ts";
+import { APPROVAL_BUTTON_PREFIX } from "./builders.ts";
 import { submitDraftCommand } from "./command.ts";
 
 const MIN_DRAFT_LENGTH: number = 200;
