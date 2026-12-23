@@ -1,6 +1,8 @@
 import {
   ActionRowBuilder,
+  ButtonBuilder,
   type ButtonInteraction,
+  ButtonStyle,
   type Client,
   EmbedBuilder,
   ModalBuilder,
@@ -109,6 +111,18 @@ function timeProblem(text: string, now: number): Date | string {
   if (at <= now) return "Pick a time in the future.";
   if (at > now + MAX_AHEAD_MS) return "Pick a time within the next 6 months.";
   return parsed.instant;
+}
+
+export function buildScheduleRow(
+  draftMessageId: string,
+  botReplyId: string,
+): ActionRowBuilder<ButtonBuilder> {
+  const button = new ButtonBuilder()
+    .setCustomId(`${SCHEDULE_BUTTON_PREFIX}${draftMessageId}:${botReplyId}`)
+    .setLabel("Post at a set time")
+    .setStyle(ButtonStyle.Secondary);
+
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(button);
 }
 
 // #endregion
