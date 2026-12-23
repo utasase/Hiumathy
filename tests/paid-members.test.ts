@@ -189,8 +189,9 @@ describe("parsePaidMemberSheet", () => {
       parsed.entries.map((entry) => [entry.name, entry.coversFrom, entry.coversUntil]),
     ).toEqual([
       ["June 30", SPRING_2027.coversFrom, SPRING_2027.coversUntil],
-      ["July 1", FALL_2027.coversFrom, FALL_2027.coversUntil],
-      ["July 31", FALL_2027.coversFrom, FALL_2027.coversUntil],
+      // From July 1, so a July payer can register right away.
+      ["July 1", "2027-07-01", FALL_2027.coversUntil],
+      ["July 31", "2027-07-01", FALL_2027.coversUntil],
     ]);
   });
 

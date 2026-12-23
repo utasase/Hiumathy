@@ -113,11 +113,14 @@ function parsePaidDate(cell: unknown): string | null {
 }
 
 // July to December pays for fall (July is for the coming fall); January to June for spring.
+// A July payment counts from July 1, so its payer can register right away.
 function semesterOf(day: string): { coversFrom: string; coversUntil: string } {
   const year = day.slice(0, 4);
-  return Number(day.slice(5, 7)) >= 7
-    ? { coversFrom: `${year}-08-01`, coversUntil: `${year}-12-31` }
-    : { coversFrom: `${year}-01-01`, coversUntil: `${year}-07-31` };
+  const month = Number(day.slice(5, 7));
+  if (month < 7) {
+    return { coversFrom: `${year}-01-01`, coversUntil: `${year}-07-31` };
+  }
+  return { coversFrom: `${year}-${month === 7 ? "07" : "08"}-01`, coversUntil: `${year}-12-31` };
 }
 
 function columnIndexes(header: readonly unknown[]): Record<Column, number> {

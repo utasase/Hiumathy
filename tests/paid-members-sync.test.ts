@@ -374,6 +374,17 @@ describe.skipIf(!hasTestDatabase)("paid-member sync (real Postgres)", () => {
     expect(await paid({ email: ALEX.email }, nextFall)).toBe(false);
   });
 
+  test("a semester paid in July counts from then through the fall", async () => {
+    sheetValues = [HEADER, sheetRow(BLAIR, 0).with(1, "7/15/2026")];
+    await runSync();
+
+    const noonOn = (day: string) => new Date(`${day}T17:00:00.000Z`);
+    expect(await paid({ email: BLAIR.email }, noonOn("2026-07-20"))).toBe(true);
+    expect(await paid({ email: BLAIR.email }, noonOn("2026-09-01"))).toBe(true);
+    expect(await paid({ email: BLAIR.email }, noonOn("2026-12-31"))).toBe(true);
+    expect(await paid({ email: BLAIR.email }, noonOn("2027-01-02"))).toBe(false);
+  });
+
   test("the lookup goes by the date in Chicago", async () => {
     sheetValues = sheet(BLAIR);
     await runSync();
