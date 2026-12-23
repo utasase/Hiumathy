@@ -25,6 +25,7 @@ import { answer, type Handler, notifyOfficers, safely } from "./interactions.ts"
 import {
   type DescribedOutcome,
   describeOutcome,
+  finishRegistration,
   membershipOf,
   type RegisterSettings,
   type Reply,
@@ -35,6 +36,7 @@ import {
 export const REGISTER_COMMAND_NAME = "register";
 // Forms are not routed by core; the module matches these itself.
 export const EMAIL_FORM_PREFIX = "registry:email-form:";
+export const CODE_FORM_PREFIX = "registry:code-form:";
 
 const WHO_SHOULD_REGISTER =
   "SASE paid members: register to get the paid-member role and count for houses and points.";
@@ -67,10 +69,12 @@ function forOwner<I extends ButtonInteraction | ModalSubmitInteraction>(
   });
 }
 
-// Gives the paid-member role. Whether it was given; a failure is logged.
+// Gives the paid-member role and sets the nickname. Whether the role was given; a failure is
+// logged.
 async function giveRole(
   interaction: RepliableInteraction,
   context: RegisterContext,
+  firstName: string | null,
 ): Promise<boolean> {
   try {
     const member = await interaction.guild?.members.fetch(interaction.user.id);
@@ -78,6 +82,14 @@ async function giveRole(
       throw new Error("not in the server");
     }
     await member.roles.add(context.paidMemberRoleId);
+    if (firstName) {
+      // Fails for members above the bot's role, such as the server owner; the role matters more.
+      await member.setNickname(firstName).catch((err: unknown) => {
+        context.logger.warn("Couldn't set a registered member's nickname", {
+          error: errorType(err),
+        });
+      });
+    }
     return true;
   } catch (err) {
     context.logger.error("Couldn't give the paid-member role", { error: errorType(err) });
@@ -153,7 +165,7 @@ export const handleRegisterCommand: Handler<ChatInputCommandInteraction, Registe
     // E.g. giving it failed before, or the member left the server and came back.
     if (hasRole) {
       await answer(interaction, { content: status });
-    } else if (await giveRole(interaction, context)) {
+    } else if (await giveRole(interaction, context, null)) {
       await answer(interaction, { content: `${status} I gave you the paid-member role again.` });
     } else {
       await answer(interaction, (await roleNotGiven(interaction, context)).reply);
@@ -177,6 +189,21 @@ export const handleStartButton: Handler<ButtonInteraction, RegisterContext> = fo
       .setRequired(true);
     await interaction.showModal(
       form(`${EMAIL_FORM_PREFIX}${interaction.user.id}`, "Register as a SASE paid member", input),
+    );
+  },
+);
+
+export const handleEnterCodeButton: Handler<ButtonInteraction, RegisterContext> = forOwner(
+  async (interaction) => {
+    const input = new TextInputBuilder()
+      .setCustomId("code")
+      .setLabel("6-digit code from your email")
+      .setStyle(TextInputStyle.Short)
+      .setMinLength(6)
+      .setMaxLength(6)
+      .setRequired(true);
+    await interaction.showModal(
+      form(`${CODE_FORM_PREFIX}${interaction.user.id}`, "Enter your code", input),
     );
   },
 );
@@ -207,5 +234,28 @@ export const handleEmailForm: Handler<ModalSubmitInteraction, RegisterContext> =
       new Date(),
     );
     await respond(interaction, context, describeOutcome(outcome, interaction.user.id));
+  },
+);
+
+export const handleCodeForm: Handler<ModalSubmitInteraction, RegisterContext> = forOwner(
+  async (interaction, context) => {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const outcome = await finishRegistration(
+      context.db,
+      context.settings,
+      interaction.user.id,
+      interaction.fields.getTextInputValue("code"),
+      new Date(),
+    );
+    // The link is saved either way; without the role the member is sent to Get help.
+    const roleMissing =
+      outcome.kind === "linked" && !(await giveRole(interaction, context, outcome.firstName));
+    await respond(
+      interaction,
+      context,
+      roleMissing
+        ? await roleNotGiven(interaction, context)
+        : describeOutcome(outcome, interaction.user.id),
+    );
   },
 );
