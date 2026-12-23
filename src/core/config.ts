@@ -1,5 +1,3 @@
-import type { ServiceAccount } from "../registry/google_sheets.ts";
-
 export const ALL_MODULES = ["ai", "registry", "points", "announcements", "meetings"] as const;
 
 export type ModuleName = (typeof ALL_MODULES)[number];
@@ -16,6 +14,12 @@ const PAID_MEMBER_KEYS = [
   "GOOGLE_SERVICE_ACCOUNT_EMAIL",
   "GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY",
 ] as const;
+
+export interface ServiceAccount {
+  readonly email: string;
+  // PKCS#8 PEM, as in the service account's JSON key file.
+  readonly privateKey: string;
+}
 
 export interface PaidMembersConfig {
   // This school year's spreadsheet. Officers start a new one each year and update both values.

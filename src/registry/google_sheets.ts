@@ -1,17 +1,13 @@
 // Reads a Google Sheet as a service account: signs a JWT, trades it for an access token, then
 // calls `values.get`. Built on fetch and WebCrypto, so it needs no Google client library.
 
+import type { ServiceAccount } from "../core/config.ts";
+
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets.readonly";
 const TOKEN_LIFETIME_SECONDS = 3600;
 // Every column of the first tab. The paid-member sheet ends at column S.
 const RANGE = "A1:ZZ";
-
-export interface ServiceAccount {
-  readonly email: string;
-  // PKCS#8 PEM, as in the service account's JSON key file.
-  readonly privateKey: string;
-}
 
 // Carries only what failed and the HTTP status: Google's response bodies are never included.
 export class SheetReadError extends Error {
