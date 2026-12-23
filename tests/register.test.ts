@@ -9,8 +9,10 @@ import {
   spyOn,
   test,
 } from "bun:test";
+import { eq, sql } from "drizzle-orm";
 
 import { runMigrations } from "../src/core/db.ts";
+import { createLogger } from "../src/core/logger.ts";
 import {
   actionLog,
   codeEmailsToAddress,
@@ -27,6 +29,7 @@ import {
   describeOutcome,
   finishRegistration,
   type RegisterSettings,
+  requestHelp,
   startRegistration,
 } from "../src/registry/register.ts";
 import { createTestDatabase, hasTestDatabase, type TestDatabase } from "./helpers/test-database.ts";
@@ -89,6 +92,8 @@ describe.skipIf(!hasTestDatabase)("/register steps (real Postgres)", () => {
   let fetchSpy: Mock<typeof fetch>;
   let sent: { to: string; subject: string; text: string }[];
   let brevoStatus: number;
+  let logs: string[];
+  const logger = createLogger("register.test", (_level, line) => logs.push(line));
 
   async function addPaidMember(email: string, name: string, schoolYear = "2026-27") {
     const startYear = Number(schoolYear.slice(0, 4));
@@ -114,6 +119,7 @@ describe.skipIf(!hasTestDatabase)("/register steps (real Postgres)", () => {
   });
 
   beforeEach(async () => {
+    logs = [];
     for (const table of [
       verificationCodes,
       registrationDays,
@@ -171,6 +177,14 @@ describe.skipIf(!hasTestDatabase)("/register steps (real Postgres)", () => {
       .from(actionLog);
   }
 
+  async function lastOutcome(discordUserId = MEMBER): Promise<string | null | undefined> {
+    const [row] = await database.db
+      .select({ lastOutcome: registrationDays.lastOutcome })
+      .from(registrationDays)
+      .where(eq(registrationDays.discordUserId, discordUserId));
+    return row?.lastOutcome;
+  }
+
   test("a paid member gets a code by email, and the right code links them", async () => {
     expect(await start(` ${PAID_EMAIL.toUpperCase()} `)).toEqual({ kind: "code_sent" });
 
@@ -179,6 +193,7 @@ describe.skipIf(!hasTestDatabase)("/register steps (real Postgres)", () => {
     expect(sent[0]?.text).toContain("expires in 10 minutes");
     expect(await finish(` ${sentCode()} `)).toEqual({ kind: "linked", firstName: "Alex" });
     expect(await findLink(database.db, MEMBER)).toMatchObject({ linkedAt: NOW });
+    expect(await lastOutcome()).toBe("linked");
   });
 
   test("a paid member listed with a non-UTA email can register with it", async () => {
@@ -359,5 +374,88 @@ describe.skipIf(!hasTestDatabase)("/register steps (real Postgres)", () => {
     for (const secret of [PAID_EMAIL, UNPAID_EMAIL, "alex.example", "blair.example", code]) {
       expect(saved).not.toContain(secret);
     }
+  });
+
+  describe("asking officers for help", () => {
+    test("posts the latest step, such as an email not on the paid list, and is logged", async () => {
+      await start(UNPAID_EMAIL);
+      const posts: string[] = [];
+
+      expect(
+        await requestHelp(database.db, logger, MEMBER, NOW, async (text) => void posts.push(text)),
+      ).toBe("sent");
+      expect(posts).toEqual([
+        `<@${MEMBER}> needs help registering. Last step: not on this year's paid list.`,
+      ]);
+      expect(await actions()).toEqual([{ action: "registry.help", targetId: MEMBER }]);
+    });
+
+    test("a step the bot no longer knows is named as unknown", async () => {
+      await database.db
+        .insert(registrationDays)
+        .values({ discordUserId: MEMBER, day: "2026-10-19", lastOutcome: "retired_kind" });
+      const posts: string[] = [];
+
+      expect(
+        await requestHelp(database.db, logger, MEMBER, NOW, async (text) => void posts.push(text)),
+      ).toBe("sent");
+      expect(posts).toEqual([`<@${MEMBER}> needs help registering. Last step: unknown.`]);
+    });
+
+    test("once the post went out, a failed action-log write is only logged", async () => {
+      const posts: string[] = [];
+      await database.db.execute(sql`ALTER TABLE action_log RENAME TO action_log_away`);
+      try {
+        expect(
+          await requestHelp(
+            database.db,
+            logger,
+            MEMBER,
+            NOW,
+            async (text) => void posts.push(text),
+          ),
+        ).toBe("sent");
+      } finally {
+        await database.db.execute(sql`ALTER TABLE action_log_away RENAME TO action_log`);
+      }
+      expect(posts).toHaveLength(1);
+      expect(logs.some((line) => line.includes("Couldn't log a /register help request"))).toBe(
+        true,
+      );
+    });
+
+    test("works with no step today", async () => {
+      const posts: string[] = [];
+      await requestHelp(database.db, logger, MEMBER, NOW, async (text) => void posts.push(text));
+      expect(posts).toEqual([`<@${MEMBER}> needs help registering.`]);
+    });
+
+    test("is sent once a day per Discord account", async () => {
+      const post = async () => {};
+      await requestHelp(database.db, logger, MEMBER, NOW, post);
+
+      expect(await requestHelp(database.db, logger, MEMBER, NOW, post)).toBe("already");
+      expect(await requestHelp(database.db, logger, OTHER_ACCOUNT, NOW, post)).toBe("sent");
+      const tomorrow = new Date(NOW.getTime() + 24 * 60 * MINUTE);
+      expect(await requestHelp(database.db, logger, MEMBER, tomorrow, post)).toBe("sent");
+    });
+
+    test("a post that fails is not counted, so the member can try again", async () => {
+      await expect(
+        requestHelp(database.db, logger, MEMBER, NOW, async () => {
+          throw new Error("Discord is down");
+        }),
+      ).rejects.toThrow("Discord is down");
+      expect(await actions()).toEqual([]);
+
+      expect(await requestHelp(database.db, logger, MEMBER, NOW, async () => {})).toBe("sent");
+    });
+
+    test("asking for help does not use up a code email", async () => {
+      await requestHelp(database.db, logger, MEMBER, NOW, async () => {});
+      for (let send = 0; send < 3; send++) {
+        expect((await start(PAID_EMAIL)).kind).toBe("code_sent");
+      }
+    });
   });
 });

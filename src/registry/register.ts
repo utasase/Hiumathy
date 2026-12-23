@@ -1,9 +1,14 @@
 // The steps of /register (#19), without Discord. An email gets the same answer in Discord whether
 // or not it has paid: only its inbox learns which, by the code or by a "not on the list" email.
 
+import { and, eq } from "drizzle-orm";
+
 import { recordAction } from "../core/action_logger.ts";
 import { type EmailConfig, isEmailAddress } from "../core/config.ts";
 import type { Database } from "../core/db.ts";
+import { errorType, type Logger } from "../core/logger.ts";
+import { chicagoDate } from "../core/scheduler.ts";
+import { registrationDays } from "../core/schema.ts";
 
 import { EmailSendError, sendEmail } from "./email_sender.ts";
 import { importHashKey } from "./keyed_hash.ts";
@@ -20,7 +25,7 @@ export interface RegisterSettings {
   readonly contact: string;
 }
 
-// What happened at a step of /register.
+// What happened at a step of /register. The latest one each day is saved for Get help.
 export type RegisterOutcome =
   | {
       readonly kind:
@@ -53,6 +58,8 @@ export interface Reply {
 interface OutcomeInfo<K extends OutcomeKind> {
   // What the member sees, only ever in their own private reply.
   readonly reply: (outcome: OutcomeOf<K>) => Reply;
+  // How officers see it as the last step when the member asks for help.
+  readonly lastStep: string;
   // Saved in the action log and posted to officers, when they return something.
   readonly action?: (outcome: OutcomeOf<K>) => string | undefined;
   readonly notice?: (userId: string, outcome: OutcomeOf<K>) => string | undefined;
@@ -71,9 +78,11 @@ const OUTCOMES: { readonly [K in OutcomeKind]: OutcomeInfo<K> } = {
       content: "That doesn't look like an email address. Use the email you paid SASE dues with.",
       buttons: ["start", "help"],
     }),
+    lastStep: "typed something that isn't an email address",
   },
   already_linked: {
     reply: () => ({ content: "You're already registered as a SASE paid member." }),
+    lastStep: "already registered",
   },
   code_limit: {
     reply: () => ({
@@ -82,6 +91,7 @@ const OUTCOMES: { readonly [K in OutcomeKind]: OutcomeInfo<K> } = {
         "try again tomorrow.",
       buttons: ["help"],
     }),
+    lastStep: "reached the daily limit of code emails",
     action: ({ firstRefusal }) => (firstRefusal ? "registry.code_limit" : undefined),
     notice: (userId, { firstRefusal }) => {
       if (firstRefusal === "account") {
@@ -94,35 +104,40 @@ const OUTCOMES: { readonly [K in OutcomeKind]: OutcomeInfo<K> } = {
     },
   },
   // The same reply for both, so Discord never shows who paid.
-  code_sent: { reply: () => CHECK_EMAIL },
-  not_on_paid_list: { reply: () => CHECK_EMAIL },
+  code_sent: { reply: () => CHECK_EMAIL, lastStep: "code emailed" },
+  not_on_paid_list: { reply: () => CHECK_EMAIL, lastStep: "not on this year's paid list" },
   email_failed: {
     reply: () => ({
       content: "Couldn't send the email. Try again in a few minutes.",
       buttons: ["help"],
     }),
+    lastStep: "the email couldn't be sent",
     log: "Couldn't send a /register email",
   },
   linked: {
     reply: () => ({ content: "You're registered! You now have the SASE paid-member role." }),
+    lastStep: "registered",
   },
   role_not_given: {
     reply: () => ({
       content: "You're registered, but I couldn't give you the paid-member role. Press Get help.",
       buttons: ["help"],
     }),
+    lastStep: "registered, but the paid-member role couldn't be given",
   },
   wrong_code: {
     reply: ({ triesLeft }) => ({
       content: `That code isn't right, ${triesLeft === 1 ? "1 try" : `${triesLeft} tries`} left.`,
       buttons: ["code", "help"],
     }),
+    lastStep: "wrong code",
   },
   code_expired: {
     reply: () => ({
       content: "That code expired. Run /register to get a new one.",
       buttons: ["help"],
     }),
+    lastStep: "code expired",
   },
   too_many_wrong_codes: {
     reply: () => ({
@@ -130,11 +145,13 @@ const OUTCOMES: { readonly [K in OutcomeKind]: OutcomeInfo<K> } = {
         "Too many wrong codes. Run /register to get a new code, or press Get help to reach an officer.",
       buttons: ["help"],
     }),
+    lastStep: "too many wrong codes",
     action: () => "registry.too_many_codes",
     notice: (userId) => `<@${userId}> entered 5 wrong /register codes.`,
   },
   no_code: {
     reply: () => ({ content: "There's no code waiting for you. Run /register to get one." }),
+    lastStep: "entered a code with none sent",
   },
   duplicate: {
     reply: () => ({
@@ -142,6 +159,7 @@ const OUTCOMES: { readonly [K in OutcomeKind]: OutcomeInfo<K> } = {
         "That email is already registered to another Discord account. An officer has been told.",
       buttons: ["help"],
     }),
+    lastStep: "email already registered to another Discord account",
     action: () => "registry.duplicate",
     notice: (userId, { linkedTo }) =>
       `<@${userId}> verified an email already registered to <@${linkedTo}>.`,
@@ -172,12 +190,25 @@ export function describeOutcome<K extends OutcomeKind>(
   };
 }
 
-// The one place outcomes are saved: in the action log, for those officers must see.
+function isOutcomeKind(value: string): value is OutcomeKind {
+  return Object.hasOwn(OUTCOMES, value);
+}
+
+// The one place outcomes are saved: as the day's last step, and in the action log for those
+// officers must see.
 async function settle<K extends OutcomeKind>(
   db: Database,
   discordUserId: string,
+  now: Date,
   outcome: OutcomeOf<K>,
 ): Promise<RegisterOutcome> {
+  await db
+    .insert(registrationDays)
+    .values({ discordUserId, day: chicagoDate(now), lastOutcome: outcome.kind })
+    .onConflictDoUpdate({
+      target: [registrationDays.discordUserId, registrationDays.day],
+      set: { lastOutcome: outcome.kind },
+    });
   const info: OutcomeInfo<K> = OUTCOMES[outcome.kind];
   const action = info.action?.(outcome);
   if (action) {
@@ -187,9 +218,13 @@ async function settle<K extends OutcomeKind>(
 }
 
 // After a link, when Discord refused the paid-member role.
-export function recordRoleNotGiven(db: Database, discordUserId: string): Promise<RegisterOutcome> {
+export function recordRoleNotGiven(
+  db: Database,
+  discordUserId: string,
+  now: Date,
+): Promise<RegisterOutcome> {
   const outcome: RegisterOutcome = { kind: "role_not_given" };
-  return settle(db, discordUserId, outcome);
+  return settle(db, discordUserId, now, outcome);
 }
 
 export type Membership =
@@ -274,7 +309,7 @@ export async function startRegistration(
 ): Promise<RegisterOutcome> {
   const email = typedEmail.trim().toLowerCase();
   const outcome = await sendRegistrationEmail(db, settings, discordUserId, email, now);
-  return settle(db, discordUserId, outcome);
+  return settle(db, discordUserId, now, outcome);
 }
 
 async function linkWithCode(
@@ -316,5 +351,57 @@ export async function finishRegistration(
   now: Date,
 ): Promise<RegisterOutcome> {
   const outcome = await linkWithCode(db, settings, discordUserId, typedCode.trim(), now);
-  return settle(db, discordUserId, outcome);
+  return settle(db, discordUserId, now, outcome);
+}
+
+export type HelpResult = "sent" | "already";
+
+// Once a day per account, so the button can't flood the officers' channel. The day's request is
+// claimed first so two presses can't both post, and given back if anything fails before the post
+// went out. Logged as the member's own action.
+export async function requestHelp(
+  db: Database,
+  logger: Logger,
+  discordUserId: string,
+  now: Date,
+  post: (content: string) => Promise<void>,
+): Promise<HelpResult> {
+  const day = chicagoDate(now);
+  const [claimed] = await db
+    .insert(registrationDays)
+    .values({ discordUserId, day, helpRequested: true })
+    .onConflictDoUpdate({
+      target: [registrationDays.discordUserId, registrationDays.day],
+      set: { helpRequested: true },
+      setWhere: eq(registrationDays.helpRequested, false),
+    })
+    .returning({ lastOutcome: registrationDays.lastOutcome });
+  if (!claimed) {
+    return "already";
+  }
+  try {
+    const last = claimed.lastOutcome;
+    const lastStep =
+      last === null
+        ? ""
+        : ` Last step: ${isOutcomeKind(last) ? OUTCOMES[last].lastStep : "unknown"}.`;
+    await post(`<@${discordUserId}> needs help registering.${lastStep}`);
+  } catch (err) {
+    await db
+      .update(registrationDays)
+      .set({ helpRequested: false })
+      .where(and(eq(registrationDays.discordUserId, discordUserId), eq(registrationDays.day, day)));
+    throw err;
+  }
+  // Officers already have the request, so a failure here must not tell the member it failed.
+  try {
+    await recordAction(db, {
+      actorId: discordUserId,
+      action: "registry.help",
+      targetId: discordUserId,
+    });
+  } catch (err) {
+    logger.error("Couldn't log a /register help request", { error: errorType(err) });
+  }
+  return "sent";
 }

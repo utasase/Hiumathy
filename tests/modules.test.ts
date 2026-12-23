@@ -70,13 +70,14 @@ describe("feature module stubs", () => {
       await client.destroy();
     }
 
-    expect(logs).toHaveLength(6);
+    expect(logs).toHaveLength(7);
     expect(logs[0]).toContain("[ai] AI module registered");
     expect(logs[1]).toContain("[registry] Registry module registered");
     expect(logs[2]).toContain("[registry] Paid-member sync is off");
-    expect(logs[3]).toContain("[points] Points module registered");
-    expect(logs[4]).toContain("[announcements] Announcements module registered");
-    expect(logs[5]).toContain("[meetings] Meetings module registered");
+    expect(logs[3]).toContain("[registry] /register is off");
+    expect(logs[4]).toContain("[points] Points module registered");
+    expect(logs[5]).toContain("[announcements] Announcements module registered");
+    expect(logs[6]).toContain("[meetings] Meetings module registered");
   });
 
   test("does not fetch partial message updates outside the screening channel", async () => {

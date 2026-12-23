@@ -15,7 +15,7 @@ import {
   TextInputStyle,
 } from "discord.js";
 
-import { recordAction } from "../core/action_logger.ts";
+import { postAction, recordAction } from "../core/action_logger.ts";
 import type { Database } from "../core/db.ts";
 import { errorType, type Logger } from "../core/logger.ts";
 import { memberRoleIds } from "../core/permissions.ts";
@@ -26,10 +26,12 @@ import {
   type DescribedOutcome,
   describeOutcome,
   finishRegistration,
+  type HelpResult,
   membershipOf,
   type RegisterSettings,
   type Reply,
   recordRoleNotGiven,
+  requestHelp,
   startRegistration,
 } from "./register.ts";
 
@@ -97,9 +99,9 @@ async function giveRole(
   }
 }
 
-// For a linked member whose role Discord refused.
+// The role and the day's last step, for a linked member whose role Discord refused.
 async function roleNotGiven(interaction: RepliableInteraction, context: RegisterContext) {
-  const outcome = await recordRoleNotGiven(context.db, interaction.user.id);
+  const outcome = await recordRoleNotGiven(context.db, interaction.user.id, new Date());
   return describeOutcome(outcome, interaction.user.id);
 }
 
@@ -257,5 +259,33 @@ export const handleCodeForm: Handler<ModalSubmitInteraction, RegisterContext> = 
         ? await roleNotGiven(interaction, context)
         : describeOutcome(outcome, interaction.user.id),
     );
+  },
+);
+
+export const handleHelpButton: Handler<ButtonInteraction, RegisterContext> = forOwner(
+  async (interaction, context) => {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    let result: HelpResult;
+    try {
+      result = await requestHelp(
+        context.db,
+        context.logger,
+        interaction.user.id,
+        new Date(),
+        (content) => postAction(interaction.client, context.actionLogChannelId, { content }),
+      );
+    } catch (err) {
+      context.logger.error("Couldn't post a /register help request", { error: errorType(err) });
+      await answer(interaction, {
+        content: "Your request didn't go through. Try again in a few minutes.",
+      });
+      return;
+    }
+    await answer(interaction, {
+      content:
+        result === "sent"
+          ? "An officer has been told and will reach out to you."
+          : "You already asked for help today. An officer will reach out to you.",
+    });
   },
 );

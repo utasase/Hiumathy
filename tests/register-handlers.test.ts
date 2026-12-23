@@ -16,6 +16,7 @@ import type {
   ModalSubmitInteraction,
 } from "discord.js";
 
+import { loadConfig } from "../src/core/config.ts";
 import { type Database, runMigrations } from "../src/core/db.ts";
 import { createLogger } from "../src/core/logger.ts";
 import {
@@ -24,9 +25,11 @@ import {
   paidMembers,
   registrationDays,
   registryLinks,
+  scheduledJobs,
   verificationCodes,
 } from "../src/core/schema.ts";
 
+import { registryModule } from "../src/registry/index.ts";
 import {
   CODE_BUTTON_PREFIX,
   HELP_BUTTON_PREFIX,
@@ -39,6 +42,7 @@ import {
   handleCodeForm,
   handleEmailForm,
   handleEnterCodeButton,
+  handleHelpButton,
   handleRegisterCommand,
   handleStartButton,
   type RegisterContext,
@@ -55,6 +59,23 @@ const LOG_CHANNEL = "100000000000000003";
 const PAID_EMAIL = "alex.example@mavs.uta.edu";
 const UNPAID_EMAIL = "blair.example@mavs.uta.edu";
 const SOMETHING_WENT_WRONG = "Something went wrong. Try again, or press Get help.";
+const PRIVATE_KEY = "-----BEGIN PRIVATE KEY-----\nZmFrZS1rZXk=\n-----END PRIVATE KEY-----\n";
+
+const BASE_ENV = {
+  HIUMATHY_TOKEN: "fake-token",
+  DATABASE_URL: "postgres://postgres:postgres@localhost:5432/hiumathy",
+  LLM_BASE_URL: "https://api.example.com/v1",
+  LLM_MODEL: "test-model",
+  OFFICERS_ROLE_ID: "100000000000000001",
+  MEMBERS_ROLE_ID: MEMBERS_ROLE,
+  ACTION_LOG_CHANNEL_ID: LOG_CHANNEL,
+  ANNOUNCEMENTS_CHANNEL_ID: "100000000000000004",
+  ANNOUNCEMENT_SCREENING_CHANNEL_ID: "100000000000000005",
+  SASE_BULLETIN_CHANNEL_ID: "100000000000000007",
+  SASE_FORMS_CHANNEL_ID: "100000000000000008",
+  HOUSE_ROLE_IDS: "pokemon:100000000000000010",
+  PAID_MEMBER_ROLE_ID: PAID_ROLE,
+};
 
 interface Payload {
   readonly content?: string;
@@ -70,11 +91,32 @@ function buttonsOf(payload: unknown): { customId: string; label: string }[] {
   );
 }
 
+function fakeClient() {
+  return { on: mock(() => {}), once: mock(() => {}) };
+}
+
 describe("the /register command", () => {
   test("explains who should register", () => {
     expect(registerCommand.toJSON().description).toBe(
       "SASE paid members: register to get the paid-member role and count for houses and points.",
     );
+  });
+});
+
+describe("the registry module", () => {
+  test("turns /register off with a clear log line when its settings are missing", async () => {
+    const lines: string[] = [];
+    const client = fakeClient();
+
+    const setup = await registryModule.register({
+      client: client as never,
+      config: loadConfig(BASE_ENV),
+      db: {} as Database,
+      logger: createLogger("registry", (_level, line) => lines.push(line)),
+    });
+
+    expect(setup?.buttons?.[START_BUTTON_PREFIX]).toBeUndefined();
+    expect(lines.some((line) => line.includes("/register is off"))).toBe(true);
   });
 });
 
@@ -84,6 +126,7 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
   let emails: string[];
   let posted: unknown[];
   let logs: string[];
+  let postFails: boolean;
   let member: {
     roles: {
       add: Mock<(id: string) => Promise<void>>;
@@ -118,6 +161,9 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
       id: LOG_CHANNEL,
       isSendable: () => true,
       send: async (payload: unknown) => {
+        if (postFails) {
+          throw new Error("Discord is down");
+        }
         posted.push(payload);
         return {};
       },
@@ -178,6 +224,12 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
     return fake;
   }
 
+  async function pressHelp(userId = MEMBER): Promise<Fake> {
+    const fake = interaction(userId, `${HELP_BUTTON_PREFIX}${MEMBER}`);
+    await handleHelpButton(fake as unknown as ButtonInteraction, context());
+    return fake;
+  }
+
   async function paidHash(): Promise<string> {
     return hashMemberId(await importHashKey(HASH_KEY), { email: PAID_EMAIL });
   }
@@ -220,6 +272,7 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
       registryLinks,
       actionLog,
       paidMembers,
+      scheduledJobs,
     ]) {
       await database.db.delete(table);
     }
@@ -237,6 +290,7 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
     emails = [];
     posted = [];
     logs = [];
+    postFails = false;
     member = {
       roles: { add: mock(async () => {}), remove: mock(async () => {}) },
       setNickname: mock(async () => {}),
@@ -252,6 +306,30 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
 
   afterEach(() => {
     fetchSpy.mockRestore();
+  });
+
+  test("warns at startup while the SASE contact file still has placeholders", async () => {
+    const lines: string[] = [];
+    const config = loadConfig({
+      ...BASE_ENV,
+      PAID_MEMBERS_SHEET_ID: "fake-sheet-id",
+      PAID_MEMBERS_SCHOOL_YEAR: "2026-27",
+      MEMBER_HASH_KEY: HASH_KEY,
+      GOOGLE_SERVICE_ACCOUNT_EMAIL: "bot@example-project.iam.gserviceaccount.com",
+      GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY: PRIVATE_KEY,
+      BREVO_API_KEY: "fake-brevo-key",
+      EMAIL_SENDER_ADDRESS: "bot@example.org",
+    });
+
+    const setup = await registryModule.register({
+      client: fakeClient() as never,
+      config,
+      db: database.db,
+      logger: createLogger("registry", (_level, line) => lines.push(line)),
+    });
+
+    expect(Object.keys(setup?.buttons ?? {})).toContain(START_BUTTON_PREFIX);
+    expect(lines.filter((line) => line.includes("sase-contact.txt"))).toHaveLength(1);
   });
 
   test("/register explains itself and offers Register and Get help", async () => {
@@ -425,16 +503,23 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
     );
   });
 
-  test("a role that can't be given after the code sends the member to Get help", async () => {
+  test("a role that can't be given sends the member to Get help, and tells officers why", async () => {
     member.roles.add.mockImplementation(async () => {
       throw new Error("Missing Permissions");
     });
     await submitEmail(PAID_EMAIL);
     const fake = await submitCode(sentCode());
+    await pressHelp();
 
     expect(lastReply(fake).content).toBe(
       "You're registered, but I couldn't give you the paid-member role. Press Get help.",
     );
+    expect(posted).toEqual([
+      {
+        content: `<@${MEMBER}> needs help registering. Last step: registered, but the paid-member role couldn't be given.`,
+        allowedMentions: { parse: [] },
+      },
+    ]);
   });
 
   test("a wrong code says how many tries are left", async () => {
@@ -497,6 +582,35 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
         allowedMentions: { parse: [] },
       },
     ]);
+  });
+
+  test("Get help tells officers the latest step, once a day, without the email", async () => {
+    await submitEmail(UNPAID_EMAIL);
+    const first = await pressHelp();
+    const second = await pressHelp();
+
+    expect(posted).toEqual([
+      {
+        content: `<@${MEMBER}> needs help registering. Last step: not on this year's paid list.`,
+        allowedMentions: { parse: [] },
+      },
+    ]);
+    expect(lastReply(first).content).toBe("An officer has been told and will reach out to you.");
+    expect(lastReply(second).content).toBe(
+      "You already asked for help today. An officer will reach out to you.",
+    );
+  });
+
+  test("Get help that can't reach officers says so, and can be pressed again", async () => {
+    postFails = true;
+    const failed = await pressHelp();
+    postFails = false;
+    await pressHelp();
+
+    expect(lastReply(failed).content).toBe(
+      "Your request didn't go through. Try again in a few minutes.",
+    );
+    expect(posted).toHaveLength(1);
   });
 
   test("a button or form made for someone else is refused", async () => {
