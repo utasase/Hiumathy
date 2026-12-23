@@ -29,14 +29,26 @@ export type IsChannelOn = (channelId: string) => Promise<boolean>;
 const IGNORE: GateDecision = { action: "ignore" };
 const COOLDOWN: GateDecision = { action: "cooldown" };
 
-// A thread counts as its parent channel, except a private thread, which only its members see.
+// A thread counts as its parent channel, so a switch or cooldown on the channel covers its threads.
+export function answerChannelId(channel: {
+  readonly id: string;
+  readonly parentId?: string | null;
+  isThread(): boolean;
+}): string {
+  return channel.isThread() && channel.parentId ? channel.parentId : channel.id;
+}
+
+// A private thread is private even in a public channel: only its members see it.
 export function resolveAnswerChannel(channel: GuildTextBasedChannel): AnswerChannel {
+  // With the parent uncached, the ID still comes from `parentId` but permissions are read from
+  // the thread. That is safe: a thread's `permissionsFor` returns null without its parent, so the
+  // gate stays closed.
   const target = channel.isThread() && channel.parent ? channel.parent : channel;
   const everyoneCanView =
     channel.type !== ChannelType.PrivateThread &&
     (target.permissionsFor(channel.guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel) ??
       false);
-  return { channelId: target.id, everyoneCanView };
+  return { channelId: answerChannelId(channel), everyoneCanView };
 }
 
 // People often ping the bot's managed role instead of the bot itself.
