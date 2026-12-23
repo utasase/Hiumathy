@@ -444,6 +444,33 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
     expect(logChannel.send).toHaveBeenCalledTimes(1);
   });
 
+  test("the Post at a set time button opens a form for the time", async () => {
+    const bot = await startAnnouncements();
+    const draftId = "100000000000000010";
+    const promptId = "100000000000000012";
+
+    const shown = Promise.withResolvers<{ toJSON(): unknown }>();
+    bot.emit(
+      "interactionCreate",
+      asButton({
+        customId: `announcement:schedule:${draftId}:${promptId}`,
+        guildId: "100000000000000003",
+        member: { roles: [OFFICER_ROLE] },
+        showModal: async (modal: { toJSON(): unknown }) => shown.resolve(modal),
+      }),
+    );
+    expect((await shown.promise).toJSON()).toMatchObject({
+      custom_id: `announcement:schedule-at:${draftId}:${promptId}`,
+      components: [
+        {
+          components: [
+            expect.objectContaining({ custom_id: "when", placeholder: "2027-01-15 18:00" }),
+          ],
+        },
+      ],
+    });
+  });
+
   test("Cancel clears the confirmation prompt", async () => {
     const bot = await startAnnouncements();
 
