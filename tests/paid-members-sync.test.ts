@@ -10,7 +10,7 @@ import {
   test,
 } from "bun:test";
 import type { Client } from "discord.js";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 
 import { loadConfig } from "../src/core/config.ts";
 import { runMigrations } from "../src/core/db.ts";
@@ -18,8 +18,10 @@ import { createLogger } from "../src/core/logger.ts";
 import type { BotContext } from "../src/core/module.ts";
 import { actionLog, paidMembers, scheduledJobs } from "../src/core/schema.ts";
 
+import { importHashKey } from "../src/registry/keyed_hash.ts";
 import {
-  isPaidMember,
+  hashMemberId,
+  isPaidEmailHash,
   PAID_MEMBERS_SYNC_JOB,
   paidMembersSetup,
 } from "../src/registry/paid_members.ts";
@@ -213,8 +215,17 @@ describe.skipIf(!hasTestDatabase)("paid-member sync (real Postgres)", () => {
     );
   }
 
-  function paid(identifier: { email: string } | { mavId: string }, on: Date = NOW) {
-    return isPaidMember(database.db, HASH_KEY, identifier, on);
+  async function paid(identifier: { email: string } | { mavId: string }, on: Date = NOW) {
+    const hash = await hashMemberId(await importHashKey(HASH_KEY), identifier);
+    if ("email" in identifier) {
+      return isPaidEmailHash(database.db, hash, on);
+    }
+    // Nothing looks members up by MavID yet: check a row was saved with it.
+    const rows = await database.db
+      .select({ id: paidMembers.id })
+      .from(paidMembers)
+      .where(eq(paidMembers.mavIdHash, hash));
+    return rows.length > 0;
   }
 
   async function actionRows() {
