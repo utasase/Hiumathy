@@ -115,7 +115,7 @@ function fromChicago(wall: WallClock): Date {
   return new Date(guess);
 }
 
-function chicagoDate(instant: Date): string {
+export function chicagoDate(instant: Date): string {
   const { year, month, day } = toChicago(instant);
   return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }

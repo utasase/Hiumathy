@@ -15,6 +15,8 @@ function makeValidEnv(
     ACTION_LOG_CHANNEL_ID: "100000000000000003",
     ANNOUNCEMENTS_CHANNEL_ID: "100000000000000004",
     ANNOUNCEMENT_SCREENING_CHANNEL_ID: "100000000000000005",
+    SASE_BULLETIN_CHANNEL_ID: "100000000000000007",
+    SASE_FORMS_CHANNEL_ID: "100000000000000008",
     HOUSE_ROLE_IDS: "pokemon:100000000000000010, kirby:100000000000000011",
     HOUSE_LEADER_ROLE_IDS: "pokemon:100000000000000020, kirby:100000000000000021",
     ...overrides,
@@ -48,6 +50,8 @@ describe("loadConfig", () => {
         actionLog: "100000000000000003",
         announcements: "100000000000000004",
         announcementScreening: "100000000000000005",
+        bulletin: "100000000000000007",
+        forms: "100000000000000008",
       },
       enabledModules: [...ALL_MODULES],
     });
@@ -81,6 +85,8 @@ describe("loadConfig", () => {
       "ACTION_LOG_CHANNEL_ID is required",
       "ANNOUNCEMENTS_CHANNEL_ID is required",
       "ANNOUNCEMENT_SCREENING_CHANNEL_ID is required",
+      "SASE_BULLETIN_CHANNEL_ID is required",
+      "SASE_FORMS_CHANNEL_ID is required",
       "HOUSE_ROLE_IDS is required",
     ]);
   });
