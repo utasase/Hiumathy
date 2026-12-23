@@ -232,6 +232,43 @@ describe("loadConfig", () => {
     });
   });
 
+  describe("email sender settings", () => {
+    const emailEnv = { BREVO_API_KEY: "fake-brevo-key", EMAIL_SENDER_ADDRESS: "bot@example.org" };
+
+    function issuesFor(overrides: Record<string, string | undefined>): readonly string[] {
+      try {
+        loadConfig(makeValidEnv({ ...emailEnv, ...overrides }));
+      } catch (err) {
+        return (err as ConfigError).issues;
+      }
+      return [];
+    }
+
+    test("loads the API key and sender address when both are set", () => {
+      const config = loadConfig(makeValidEnv(emailEnv));
+      expect(config.email).toEqual({ apiKey: "fake-brevo-key", senderAddress: "bot@example.org" });
+    });
+
+    test("turns email off, without an error, when neither is set", () => {
+      expect(loadConfig(makeValidEnv()).email).toBeUndefined();
+    });
+
+    test("names the missing setting when only one is set", () => {
+      expect(issuesFor({ BREVO_API_KEY: " " })).toEqual([
+        "BREVO_API_KEY is required when the email sender is configured",
+      ]);
+      expect(issuesFor({ EMAIL_SENDER_ADDRESS: undefined })).toEqual([
+        "EMAIL_SENDER_ADDRESS is required when the email sender is configured",
+      ]);
+    });
+
+    test("rejects a sender address that is not an email address", () => {
+      expect(issuesFor({ EMAIL_SENDER_ADDRESS: "not-an-address" })).toEqual([
+        "EMAIL_SENDER_ADDRESS must be an email address",
+      ]);
+    });
+  });
+
   test("supports enabling a subset or zero feature modules and rejects unknown module names", () => {
     const subset = loadConfig(makeValidEnv({ ENABLED_MODULES: "ai, points, ai" }));
     expect(subset.enabledModules).toEqual(["ai", "points"]);
