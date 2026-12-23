@@ -1,6 +1,6 @@
-// What the registry's Discord handlers share: private replies with buttons and error handling.
-// Every button customId ends with the Discord user it was made for, so buttons work after a
-// restart.
+// What the registry's Discord handlers share: private replies with buttons, error handling and
+// officer notices. Every button customId ends with the Discord user it was made for, so buttons
+// work after a restart.
 
 import {
   ActionRowBuilder,
@@ -10,6 +10,7 @@ import {
   type RepliableInteraction,
 } from "discord.js";
 
+import { postAction } from "../core/action_logger.ts";
 import { errorType, type Logger } from "../core/logger.ts";
 
 import type { Reply, ReplyButton } from "./register.ts";
@@ -68,4 +69,19 @@ export function safely<I extends RepliableInteraction, C extends { readonly logg
       await answer(interaction, fallback).catch(() => {});
     }
   };
+}
+
+// A failed post is only logged: what it reports has already happened.
+export async function notifyOfficers(
+  interaction: RepliableInteraction,
+  context: { readonly logger: Logger; readonly actionLogChannelId: string },
+  content: string,
+): Promise<void> {
+  try {
+    await postAction(interaction.client, context.actionLogChannelId, { content });
+  } catch (err) {
+    context.logger.error("Couldn't post a registry notice to the action log", {
+      error: errorType(err),
+    });
+  }
 }

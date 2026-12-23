@@ -1,16 +1,44 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, type Mock, mock, test } from "bun:test";
-import type { ChatInputCommandInteraction } from "discord.js";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  type Mock,
+  mock,
+  spyOn,
+  test,
+} from "bun:test";
+import type {
+  ButtonInteraction,
+  ChatInputCommandInteraction,
+  ModalSubmitInteraction,
+} from "discord.js";
 
 import { type Database, runMigrations } from "../src/core/db.ts";
 import { createLogger } from "../src/core/logger.ts";
-import { actionLog, paidMembers, registryLinks } from "../src/core/schema.ts";
+import {
+  actionLog,
+  codeEmailsToAddress,
+  paidMembers,
+  registrationDays,
+  registryLinks,
+  verificationCodes,
+} from "../src/core/schema.ts";
 
-import { HELP_BUTTON_PREFIX, START_BUTTON_PREFIX } from "../src/registry/interactions.ts";
+import {
+  CODE_BUTTON_PREFIX,
+  HELP_BUTTON_PREFIX,
+  START_BUTTON_PREFIX,
+} from "../src/registry/interactions.ts";
 import { importHashKey } from "../src/registry/keyed_hash.ts";
 import { linkAccount } from "../src/registry/links.ts";
 import { hashMemberId } from "../src/registry/paid_members.ts";
 import {
+  handleEmailForm,
   handleRegisterCommand,
+  handleStartButton,
   type RegisterContext,
   registerCommand,
 } from "../src/registry/register_handlers.ts";
@@ -18,9 +46,12 @@ import { createTestDatabase, hasTestDatabase, type TestDatabase } from "./helper
 
 const HASH_KEY = "test-hash-key-that-is-at-least-32-characters";
 const MEMBER = "200000000000000001";
+const OTHER_ACCOUNT = "200000000000000002";
 const PAID_ROLE = "100000000000000030";
 const MEMBERS_ROLE = "100000000000000002";
+const LOG_CHANNEL = "100000000000000003";
 const PAID_EMAIL = "alex.example@mavs.uta.edu";
+const UNPAID_EMAIL = "blair.example@mavs.uta.edu";
 const SOMETHING_WENT_WRONG = "Something went wrong. Try again, or press Get help.";
 
 interface Payload {
@@ -47,6 +78,9 @@ describe("the /register command", () => {
 
 describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => {
   let database: TestDatabase;
+  let fetchSpy: Mock<typeof fetch>;
+  let emails: string[];
+  let posted: unknown[];
   let logs: string[];
   let member: {
     roles: {
@@ -59,19 +93,44 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
     return {
       db,
       logger: createLogger("register.test", (_level, line) => logs.push(line)),
+      settings: {
+        hashKey: HASH_KEY,
+        schoolYear: "2026-27",
+        email: { apiKey: "fake-brevo-key", senderAddress: "bot@example.org" },
+        contact: "Email: sase@example.org",
+      },
       paidMemberRoleId: PAID_ROLE,
+      actionLogChannelId: LOG_CHANNEL,
     };
   }
 
   // A fake interaction from `userId` with `roles`, recording what the bot answers.
-  function interaction(userId: string, roles: string[] = [MEMBERS_ROLE]) {
+  function interaction(
+    userId: string,
+    customId = "",
+    fields: Record<string, string> = {},
+    roles: string[] = [MEMBERS_ROLE],
+  ) {
+    const logChannel = {
+      id: LOG_CHANNEL,
+      isSendable: () => true,
+      send: async (payload: unknown) => {
+        posted.push(payload);
+        return {};
+      },
+    };
     const fake = {
       user: { id: userId },
       member: { roles },
+      customId,
       commandName: "register",
       deferred: false,
       replied: false,
+      client: {
+        channels: { fetch: async (id: string) => (id === LOG_CHANNEL ? logChannel : null) },
+      },
       guild: { members: { fetch: async () => member } },
+      fields: { getTextInputValue: (name: string) => fields[name] ?? "" },
       reply: mock(async (_payload: unknown) => {
         fake.replied = true;
       }),
@@ -79,6 +138,7 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
         fake.deferred = true;
       }),
       editReply: mock(async (_payload: unknown) => {}),
+      showModal: mock(async (_modal: unknown) => {}),
     };
     return fake;
   }
@@ -89,9 +149,23 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
     return (fake.editReply.mock.calls.at(-1)?.[0] ?? fake.reply.mock.calls.at(-1)?.[0]) as Payload;
   }
 
+  function shownModal(fake: Fake): unknown {
+    const modal = fake.showModal.mock.calls[0]?.[0] as { toJSON(): unknown } | undefined;
+    if (!modal) {
+      throw new Error("no form was shown");
+    }
+    return modal.toJSON();
+  }
+
   async function runCommand(userId = MEMBER, roles?: string[], db?: Database): Promise<Fake> {
-    const fake = interaction(userId, roles);
+    const fake = interaction(userId, "", {}, roles);
     await handleRegisterCommand(fake as unknown as ChatInputCommandInteraction, context(db));
+    return fake;
+  }
+
+  async function submitEmail(email: string, userId = MEMBER): Promise<Fake> {
+    const fake = interaction(userId, `registry:email-form:${userId}`, { email });
+    await handleEmailForm(fake as unknown as ModalSubmitInteraction, context());
     return fake;
   }
 
@@ -118,7 +192,14 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
   });
 
   beforeEach(async () => {
-    for (const table of [registryLinks, actionLog, paidMembers]) {
+    for (const table of [
+      verificationCodes,
+      registrationDays,
+      codeEmailsToAddress,
+      registryLinks,
+      actionLog,
+      paidMembers,
+    ]) {
       await database.db.delete(table);
     }
     await database.db.insert(paidMembers).values({
@@ -132,8 +213,21 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
       coversFrom: "2000-01-01",
       coversUntil: "2999-12-31",
     });
+    emails = [];
+    posted = [];
     logs = [];
     member = { roles: { add: mock(async () => {}), remove: mock(async () => {}) } };
+    fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
+      _input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      emails.push(JSON.parse(String(init?.body)).textContent);
+      return Response.json({}, { status: 201 });
+    }) as typeof fetch);
+  });
+
+  afterEach(() => {
+    fetchSpy.mockRestore();
   });
 
   test("/register explains itself and offers Register and Get help", async () => {
@@ -251,5 +345,81 @@ describe.skipIf(!hasTestDatabase)("/register in Discord (real Postgres)", () => 
     expect(lastReply(fake).content).toBe(SOMETHING_WENT_WRONG);
     expect(logs).toHaveLength(1);
     expect(logs[0]).toContain('"error":"TypeError"');
+  });
+
+  test("Register opens a private form asking for the email", async () => {
+    const fake = interaction(MEMBER, `${START_BUTTON_PREFIX}${MEMBER}`);
+    await handleStartButton(fake as unknown as ButtonInteraction, context());
+
+    expect(shownModal(fake)).toMatchObject({
+      custom_id: `registry:email-form:${MEMBER}`,
+      components: [
+        { components: [{ custom_id: "email", label: "Email you paid SASE dues with" }] },
+      ],
+    });
+  });
+
+  test("paid and unpaid emails get the same reply in Discord", async () => {
+    const paid = lastReply(await submitEmail(PAID_EMAIL, MEMBER));
+    const unpaid = lastReply(await submitEmail(UNPAID_EMAIL, OTHER_ACCOUNT));
+
+    expect(paid.content).toBe("Check your email, then press Enter code.");
+    expect(unpaid.content).toBe(paid.content);
+    expect(buttonsOf(paid)).toEqual([
+      { customId: `${CODE_BUTTON_PREFIX}${MEMBER}`, label: "Enter code" },
+      { customId: `${HELP_BUTTON_PREFIX}${MEMBER}`, label: "Get help" },
+    ]);
+    expect(buttonsOf(unpaid).map((button) => button.label)).toEqual(["Enter code", "Get help"]);
+    expect(posted).toEqual([]);
+  });
+
+  test("something that isn't an email address is told so", async () => {
+    expect(lastReply(await submitEmail("alex")).content).toBe(
+      "That doesn't look like an email address. Use the email you paid SASE dues with.",
+    );
+  });
+
+  test("the first code email over the daily limit is posted to the action log", async () => {
+    for (let send = 0; send < 5; send++) {
+      await submitEmail(PAID_EMAIL);
+    }
+    const fake = await submitEmail(PAID_EMAIL);
+
+    expect(lastReply(fake).content).toBe(
+      "That's the most codes that can be sent today. Press Get help to reach an officer, or " +
+        "try again tomorrow.",
+    );
+    expect(posted).toEqual([
+      {
+        content: `<@${MEMBER}> reached the daily limit of /register code emails.`,
+        allowedMentions: { parse: [] },
+      },
+    ]);
+  });
+
+  test("a button or form made for someone else is refused", async () => {
+    const button = interaction(OTHER_ACCOUNT, `${START_BUTTON_PREFIX}${MEMBER}`);
+    await handleStartButton(button as unknown as ButtonInteraction, context());
+    const form = interaction(OTHER_ACCOUNT, `registry:email-form:${MEMBER}`, { email: PAID_EMAIL });
+    await handleEmailForm(form as unknown as ModalSubmitInteraction, context());
+
+    for (const fake of [button, form]) {
+      expect(lastReply(fake).content).toBe(
+        "This button isn't for you. Run /register to start your own.",
+      );
+    }
+    expect(button.showModal).not.toHaveBeenCalled();
+    expect(emails).toEqual([]);
+  });
+
+  test("no raw email or code appears in the logs", async () => {
+    fetchSpy.mockImplementation((async (_input: string | URL | Request): Promise<Response> => {
+      throw new Error(`could not send to ${PAID_EMAIL}`);
+    }) as typeof fetch);
+    const fake = await submitEmail(PAID_EMAIL);
+
+    expect(lastReply(fake).content).toBe("Couldn't send the email. Try again in a few minutes.");
+    expect(logs.length).toBeGreaterThan(0);
+    expect(logs.join("\n")).not.toContain("alex.example");
   });
 });
