@@ -17,6 +17,7 @@ import {
 } from "drizzle-orm/pg-core";
 
 export const jobStatus = pgEnum("job_status", ["pending", "running", "done", "failed", "missed"]);
+export type JobStatus = (typeof jobStatus.enumValues)[number];
 
 export const jobRepeat = pgEnum("job_repeat", ["daily", "weekly"]);
 export type JobRepeat = (typeof jobRepeat.enumValues)[number];
