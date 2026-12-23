@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { ChannelType, type GuildTextBasedChannel, PermissionFlagsBits } from "discord.js";
 
-import { type GateInput, ReplyGate, resolveAnswerChannel } from "../src/ai/gate.ts";
+import {
+  answerChannelId,
+  type GateInput,
+  ReplyGate,
+  resolveAnswerChannel,
+} from "../src/ai/gate.ts";
 
 const BOT_ID = "100000000000000099";
 const BOT_ROLE_ID = "300000000000000099";
@@ -129,17 +134,22 @@ describe("ReplyGate", () => {
 interface FakeChannel {
   id: string;
   parent?: FakeChannel;
+  // A thread's parent ID when the parent itself is not in the cache.
+  parentId?: string;
   everyoneCanView: boolean;
   type?: ChannelType;
 }
 
-function fakeChannel({ id, parent, everyoneCanView, type }: FakeChannel): GuildTextBasedChannel {
+function fakeChannel(channel: FakeChannel): GuildTextBasedChannel {
+  const { id, parent, everyoneCanView, type } = channel;
+  const isThread = parent !== undefined || channel.parentId !== undefined;
   return {
     id,
-    type: type ?? (parent ? ChannelType.PublicThread : ChannelType.GuildText),
+    type: type ?? (isThread ? ChannelType.PublicThread : ChannelType.GuildText),
     guild: { roles: { everyone: EVERYONE_ROLE } },
     parent: parent ? fakeChannel(parent) : null,
-    isThread: () => parent !== undefined,
+    parentId: parent?.id ?? channel.parentId ?? null,
+    isThread: () => isThread,
     permissionsFor: (role: unknown) => ({
       has: (flag: bigint) =>
         role === EVERYONE_ROLE && flag === PermissionFlagsBits.ViewChannel && everyoneCanView,
@@ -184,6 +194,11 @@ describe("resolveAnswerChannel", () => {
     expect(resolveAnswerChannel(thread)).toEqual({ channelId: GENERAL, everyoneCanView: true });
   });
 
+  test("a thread whose parent is not cached still counts as its parent channel", () => {
+    const thread = fakeChannel({ id: THREAD, everyoneCanView: true, parentId: GENERAL });
+    expect(resolveAnswerChannel(thread)).toEqual({ channelId: GENERAL, everyoneCanView: true });
+  });
+
   test("a private thread inside a public channel is private", () => {
     const thread = fakeChannel({
       id: THREAD,
@@ -202,5 +217,12 @@ describe("resolveAnswerChannel", () => {
     });
     const gate = gateWithChannelsOff();
     expect(await gate.check(ask(resolveAnswerChannel(thread)))).toEqual({ action: "ignore" });
+  });
+});
+
+describe("answerChannelId", () => {
+  test("is the parent's ID for a thread and the channel's own ID otherwise", () => {
+    expect(answerChannelId({ id: THREAD, parentId: GENERAL, isThread: () => true })).toBe(GENERAL);
+    expect(answerChannelId({ id: GENERAL, parentId: RANDOM, isThread: () => false })).toBe(GENERAL);
   });
 });
