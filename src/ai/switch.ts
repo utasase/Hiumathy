@@ -3,7 +3,7 @@ import { eq, inArray } from "drizzle-orm";
 
 import { postAction, recordAction } from "../core/action_logger.ts";
 import type { Database, Transaction } from "../core/db.ts";
-import type { Logger } from "../core/logger.ts";
+import { errorType, type Logger } from "../core/logger.ts";
 import { isOfficer, memberRoleIds } from "../core/permissions.ts";
 import { aiOff } from "../core/schema.ts";
 
@@ -82,10 +82,6 @@ function confirmation({ on, everywhere, changed, offEverywhere, channelId }: Con
     );
   }
   return `Hiumathy is ${now} ${state} in <#${channelId}>.`;
-}
-
-export function errorType(error: unknown): string {
-  return error instanceof Error ? error.name : typeof error;
 }
 
 export interface HiumathyCommandContext {
