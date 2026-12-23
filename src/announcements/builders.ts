@@ -9,7 +9,8 @@ const draftFooter = (draftId: string): string => `Draft ID: ${draftId}`;
 
 interface PublishedDetails {
   authorId: string;
-  approverId: string;
+  // Left out of the message when no approval is on record.
+  approverId: string | undefined;
   targetChannelId: string;
   messageUrl: string;
 }
@@ -28,7 +29,7 @@ export type DraftStatus =
       state: "published";
       draftId: string;
       authorId: string;
-      approverId: string;
+      approverId: string | undefined;
       targetChannelId: string;
       announcementUrl: string;
     };
@@ -73,7 +74,9 @@ export function buildStatusEmbed(status: DraftStatus): EmbedBuilder {
     .setTitle(PUBLISHED_TITLE)
     .addFields(
       { name: "Submitted By", value: `<@${status.authorId}>`, inline: true },
-      { name: "Approved By", value: `<@${status.approverId}>`, inline: true },
+      ...(status.approverId
+        ? [{ name: "Approved By", value: `<@${status.approverId}>`, inline: true }]
+        : []),
       { name: "Posted To", value: `<#${status.targetChannelId}>`, inline: true },
     );
 }
@@ -84,7 +87,11 @@ export function buildPublishedLogEmbed(details: PublishedDetails): EmbedBuilder 
   return new EmbedBuilder()
     .setColor(0x2ecc71)
     .setTitle("📢 Announcement Published")
-    .setDescription(`<@${authorId}>’s message was approved by <@${approverId}>.`)
+    .setDescription(
+      approverId
+        ? `<@${authorId}>’s message was approved by <@${approverId}>.`
+        : `<@${authorId}>’s message was published.`,
+    )
     .addFields(
       { name: "Channel", value: `<#${targetChannelId}>`, inline: true },
       { name: "Message", value: `[Jump to announcement](${messageUrl})`, inline: true },
