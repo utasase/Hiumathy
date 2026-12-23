@@ -283,6 +283,28 @@ describe("buttons and menus", () => {
     expect(handled).toEqual(["reject quota:reject:1234", "vote poll:vote:77"]);
   });
 
+  test("warns about a button or menu that no module handles, with only its prefix", async () => {
+    const lines: string[] = [];
+    const client = new FakeDiscordClient();
+    await registerEnabledModules({
+      config: makeConfig("points"),
+      modules: [{ name: "points", register: () => ({}) }],
+      client,
+      database: new FakeDatabase(),
+      logWriter: (level, line) => void lines.push(`${level} ${line}`),
+    });
+
+    client.emit(Events.InteractionCreate, button("quota:approve:1234"));
+    client.emit(Events.InteractionCreate, menu("poll:vote:77"));
+    await settle();
+
+    const warnings = lines.filter((line) => line.includes("No handler for button or menu"));
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toStartWith("warn ");
+    expect(warnings[0]).toEndWith('No handler for button or menu {"prefix":"quota:approve:"}');
+    expect(warnings[1]).toEndWith('No handler for button or menu {"prefix":"poll:vote:"}');
+  });
+
   test("rejects two handlers for the same button prefix", async () => {
     await expect(
       registerEnabledModules({

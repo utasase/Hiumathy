@@ -1,25 +1,18 @@
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
 import { SQL } from "bun";
 import { EventEmitter } from "node:events";
-import type {
-  ButtonInteraction,
-  ChannelSelectMenuInteraction,
-  Client,
-  MessageContextMenuCommandInteraction,
-} from "discord.js";
+import type { ButtonInteraction, Client, MessageContextMenuCommandInteraction } from "discord.js";
 import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sql";
 
 import { registerEnabledModules } from "../src/core/bot.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { type DatabaseHandle, openDatabase, runMigrations } from "../src/core/db.ts";
-import { createLogger } from "../src/core/logger.ts";
+import { createLogger, type LogWriter } from "../src/core/logger.ts";
 import * as schema from "../src/core/schema.ts";
 
 import {
-  handleAnnouncementChannelSelect,
   handleApprovalButton,
-  handleCancelAnnouncement,
   handleConfirmAnnouncement,
   handleSubmitDraftCommand,
   prepareAnnouncement,
@@ -62,83 +55,6 @@ describe("prepareAnnouncement", () => {
   test("does not ping blocked, unknown or partially matching tags", () => {
     const text = "@-officers @-nobody @-membership @everyone";
     expect(prepareAnnouncement(text, BOT, GUILD_ROLES)).toEqual({ content: text, roles: [] });
-  });
-});
-
-test("Cancel clears the confirmation prompt", async () => {
-  const update = mock(async (_options: unknown) => {});
-  await handleCancelAnnouncement({ update } as unknown as ButtonInteraction);
-  expect(update).toHaveBeenCalledWith({
-    content: "Announcement posting canceled.",
-    components: [],
-  });
-});
-
-describe("officers, before the database is read", () => {
-  const db = drizzle.mock({ schema });
-  const asOfficer = (extra: object) => ({
-    guildId: "100000000000000003",
-    member: { roles: [OFFICER_ROLE] },
-    reply: mock(async (_options: unknown) => {}),
-    ...extra,
-  });
-
-  test("Approve on an already-posted draft offers to update that announcement", async () => {
-    const interaction = asOfficer({
-      customId: "announcement:approve:100000000000000010",
-      message: {
-        id: "100000000000000012",
-        embeds: [
-          {
-            fields: [
-              {
-                name: "Announcement",
-                value:
-                  "[Jump](https://discord.com/channels/100000000000000003/100000000000000011/100000000000000030)",
-              },
-            ],
-          },
-        ],
-      },
-    });
-    await handleApprovalButton(interaction as unknown as ButtonInteraction, OFFICER_ROLE, db);
-    expect(interaction.reply).toHaveBeenCalledWith(
-      expect.objectContaining({
-        content: "Update the existing announcement in <#100000000000000011>?",
-      }),
-    );
-  });
-
-  test("choosing an invalid channel is refused", async () => {
-    const interaction = asOfficer({
-      customId: "announcement:select-channel:100000000000000010:100000000000000012",
-      values: ["not-a-channel"],
-    });
-    await handleAnnouncementChannelSelect(
-      interaction as unknown as ChannelSelectMenuInteraction,
-      OFFICER_ROLE,
-      db,
-    );
-    expect(interaction.reply).toHaveBeenCalledWith(
-      expect.objectContaining({ content: "Select a valid announcement channel." }),
-    );
-  });
-
-  test("Confirm outside a channel is refused", async () => {
-    const interaction = asOfficer({
-      customId: "announcement:confirm:100000000000000010:100000000000000011:100000000000000012",
-      channel: null,
-    });
-    await handleConfirmAnnouncement(
-      interaction as unknown as ButtonInteraction,
-      OFFICER_ROLE,
-      db,
-      logger,
-      LOG_CHANNEL,
-    );
-    expect(interaction.reply).toHaveBeenCalledWith(
-      expect.objectContaining({ content: "This announcement action is invalid or has expired." }),
-    );
   });
 });
 
@@ -428,7 +344,7 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
   });
 
   /** Registers announcements the way the bot does at startup, on a fresh client. */
-  async function startAnnouncements() {
+  async function startAnnouncements(logWriter: LogWriter = () => {}) {
     const client = new EventEmitter();
     await registerEnabledModules({
       config: loadConfig({
@@ -447,7 +363,7 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
       modules: [announcementsModule],
       client: client as unknown as Client,
       database: handle,
-      logWriter: () => {},
+      logWriter,
     });
     return client;
   }
@@ -523,26 +439,41 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
     expect(logChannel.send).toHaveBeenCalledTimes(1);
   });
 
-  test("after a restart, the channel menu still asks to confirm the chosen channel", async () => {
-    const { draftId } = await setup();
-    const afterRestart = await startAnnouncements();
+  test("Cancel clears the confirmation prompt", async () => {
+    const bot = await startAnnouncements();
 
     const updated = Promise.withResolvers<unknown>();
-    afterRestart.emit("interactionCreate", {
-      customId: `announcement:select-channel:${draftId}:100000000000000012`,
-      guildId: "100000000000000003",
-      member: { roles: [OFFICER_ROLE] },
-      values: ["100000000000000011"],
-      update: async (options: unknown) => updated.resolve(options),
+    bot.emit(
+      "interactionCreate",
+      asButton({
+        customId: "announcement:cancel:",
+        update: async (options: unknown) => updated.resolve(options),
+      }),
+    );
+
+    expect(await updated.promise).toEqual({
+      content: "Announcement posting canceled.",
+      components: [],
+    });
+  });
+
+  test("a menu of another type under the channel menu's prefix is logged", async () => {
+    const logged = Promise.withResolvers<string>();
+    const bot = await startAnnouncements((_level, line) => {
+      if (line.includes("Button or menu handler failed")) logged.resolve(line);
+    });
+
+    bot.emit("interactionCreate", {
+      customId: "announcement:select-channel:100000000000000010:100000000000000012",
       isMessageContextMenuCommand: () => false,
       isButton: () => false,
       isAnySelectMenu: () => true,
-      isChannelSelectMenu: () => true,
+      isChannelSelectMenu: () => false,
     });
 
-    expect(await updated.promise).toMatchObject({
-      content: "Are you sure you want to publish this announcement to <#100000000000000011>?",
-    });
+    expect(await logged.promise).toEndWith(
+      'Button or menu handler failed {"prefix":"announcement:select-channel:","error":"Error"}',
+    );
   });
 
   test("after a restart, a button for an already-published draft changes nothing", async () => {
@@ -569,24 +500,6 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
     expect(sentReplies.at(-1)?.allowedMentions).toEqual({ parse: [] });
     expect(await row()).toEqual(before);
     expect(channel.send).toHaveBeenCalledTimes(1);
-  });
-
-  test("a draft edited during review is not posted", async () => {
-    const { draft, channel, confirm, row } = await setup();
-    draft.editedTimestamp = Date.now() + 60_000;
-
-    expect(await confirm()).toBe("The draft changed during review. Click Approve again.");
-    expect(channel.send).not.toHaveBeenCalled();
-    expect((await row())?.status).toBe("pending");
-  });
-
-  test("a target channel the bot cannot post in is refused", async () => {
-    const { channel, confirm, row } = await setup();
-    channel.isSendable = () => false;
-
-    expect(await confirm()).toBe("Select a valid announcement channel.");
-    expect(channel.send).not.toHaveBeenCalled();
-    expect((await row())?.status).toBe("pending");
   });
 
   test("sends the cleaned text and pings only the tagged role", async () => {

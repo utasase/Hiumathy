@@ -375,7 +375,6 @@ export async function handleApprovalButton(
     content: "Select a channel to publish this draft to.",
     components: [buildChannelSelectRow(draftMessageId, botReplyId)],
   });
-  return;
 }
 
 export async function handleAnnouncementChannelSelect(

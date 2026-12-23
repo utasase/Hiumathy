@@ -110,9 +110,10 @@ export const announcementsModule: BotModule = {
       menus: {
         [CHANNEL_SELECT_PREFIX]: async (interaction) => {
           // MenuHandler covers every select-menu type; this one is a channel menu.
-          if (interaction.isChannelSelectMenu()) {
-            await handleAnnouncementChannelSelect(interaction, officersRoleId, db);
+          if (!interaction.isChannelSelectMenu()) {
+            throw new Error("expected a channel menu");
           }
+          await handleAnnouncementChannelSelect(interaction, officersRoleId, db);
         },
       },
     };

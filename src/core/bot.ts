@@ -100,7 +100,6 @@ export async function registerEnabledModules<TClient extends DiscordClientLike>(
     logger.info("Loaded module", { module: name });
   }
 
-  // One listener routes every module's buttons and menus.
   const interactionLogger = createLogger("interactions", logWriter);
   client.on(Events.InteractionCreate, (interaction) => {
     routeComponent(interaction as Interaction, buttonHandlers, menuHandlers, interactionLogger);
@@ -139,12 +138,19 @@ function routeComponent(
     return;
   }
   const prefix = `${interaction.customId.split(":", 2).join(":")}:`;
+  const button = interaction.isButton() ? buttons.get(prefix) : undefined;
+  const menu = interaction.isAnySelectMenu() ? menus.get(prefix) : undefined;
+  if (!button && !menu) {
+    // E.g. an old button from a module that has since been disabled.
+    logger.warn("No handler for button or menu", { prefix });
+    return;
+  }
   // Async, so a handler that throws synchronously is caught and logged too.
   const handle = async (): Promise<unknown> => {
     if (interaction.isButton()) {
-      return buttons.get(prefix)?.(interaction);
+      return button?.(interaction);
     }
-    return menus.get(prefix)?.(interaction);
+    return menu?.(interaction);
   };
   // Only the error's type: a handler's error can hold what a member typed.
   handle().catch((err: unknown) => {
