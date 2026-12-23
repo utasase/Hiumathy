@@ -1,19 +1,12 @@
 import { fileURLToPath } from "node:url";
-import {
-  type Client,
-  cleanContent,
-  Events,
-  type GuildTextBasedChannel,
-  type Message,
-} from "discord.js";
+import { type Client, Events } from "discord.js";
 
 import { errorType, type Logger } from "../core/logger.ts";
 import type { BotContext, ModuleSetup } from "../core/module.ts";
-import { isOfficer } from "../core/permissions.ts";
 import { chicagoDate, nextChicagoTime, type OneOffJob, schedule } from "../core/scheduler.ts";
 
 import { sanitizeChatText } from "./context.ts";
-import { resolveAnswerChannel } from "./gate.ts";
+import { type ChannelRead, readChannel } from "./knowledge-source.ts";
 
 const REFRESH_JOB = "sase-knowledge";
 const RESEED_JOB = "sase-knowledge-reseed";
@@ -21,15 +14,13 @@ const RESEED_HOUR = 5;
 const KNOWLEDGE_CHAR_BUDGET = 6000;
 const MAX_POST_CHARS = 1000;
 const REFRESH_EVERY_MS = 10 * 60_000;
-const LATEST_POSTS_PER_CHANNEL = 10;
 const START_MARKER = "<<<SASE KNOWLEDGE START>>>";
 const END_MARKER = "<<<SASE KNOWLEDGE END>>>";
 const POSTS_HEADING = "Recent posts, newest first:";
 const FACTS_PATH = fileURLToPath(new URL("./sase-facts.md", import.meta.url));
 
 const LINK_PATTERN = /https?:\/\/[^\s<>"'`]+/g;
-const TRAILING_MARKUP = /[*_~|.,;:!?>]$/;
-const CHANNEL_MENTION = /<#(\d{17,20})>/g;
+const TRAILING_MARKUP = /[*_~|.,;:!?]$/;
 
 export interface KnowledgePost {
   readonly channelName: string;
@@ -53,18 +44,18 @@ function count(text: string, char: string): number {
   return text.split(char).length - 1;
 }
 
-// Strips markdown and punctuation that end a sentence, but keeps a `)` the URL itself opened.
+// A `)` the URL itself opened, as in `wiki/A_(b)`, is part of it.
+function hasUnmatchedCloseParen(link: string): boolean {
+  return link.endsWith(")") && count(link, ")") > count(link, "(");
+}
+
+// Strips markdown and punctuation that end a sentence.
 function trimLink(link: string): string {
   let trimmed = link;
-  for (;;) {
-    if (TRAILING_MARKUP.test(trimmed)) {
-      trimmed = trimmed.slice(0, -1);
-    } else if (trimmed.endsWith(")") && count(trimmed, ")") > count(trimmed, "(")) {
-      trimmed = trimmed.slice(0, -1);
-    } else {
-      return trimmed;
-    }
+  while (TRAILING_MARKUP.test(trimmed) || hasUnmatchedCloseParen(trimmed)) {
+    trimmed = trimmed.slice(0, -1);
   }
+  return trimmed;
 }
 
 function collectLinks(texts: readonly string[]): string[] {
@@ -108,82 +99,12 @@ export function buildSaseKnowledge(facts: string, posts: readonly KnowledgePost[
   };
 }
 
-function isPublicChannel(channel: unknown): channel is GuildTextBasedChannel {
-  const candidate = channel as GuildTextBasedChannel | null | undefined;
-  return (
-    candidate?.isTextBased() === true &&
-    !candidate.isDMBased() &&
-    resolveAnswerChannel(candidate).everyoneCanView
-  );
-}
-
-// Anyone else could plant instructions or a phishing link in a public channel.
-async function isTrustedAuthor(
-  message: Message,
-  channel: GuildTextBasedChannel,
-  client: Client,
-  officersRoleId: string,
-): Promise<boolean> {
-  if (message.author.id === client.user?.id) return true;
-  const member =
-    message.member ?? (await channel.guild.members.fetch(message.author.id).catch(() => null));
-  return member !== null && isOfficer([...member.roles.cache.keys()], officersRoleId);
-}
-
-// `cleanContent` would show the real name of a private channel a post mentions.
-function readableText(message: Message, channel: GuildTextBasedChannel, client: Client): string {
-  const withChannels = message.content.replace(CHANNEL_MENTION, (_, id: string) => {
-    const mentioned = client.channels.cache.get(id);
-    return isPublicChannel(mentioned) ? `#${mentioned.name}` : "#private-channel";
-  });
-  return cleanContent(withChannels, channel);
-}
-
-type ChannelRead =
-  { readonly posts: KnowledgePost[] } | { readonly skipped: "missing" | "not-text" | "private" };
-
-async function readChannel(
-  client: Client,
-  channelId: string,
-  officersRoleId: string,
-): Promise<ChannelRead> {
-  const channel = await client.channels.fetch(channelId);
-  if (!channel) return { skipped: "missing" };
-  if (!channel.isTextBased() || channel.isDMBased()) return { skipped: "not-text" };
-  // A misconfigured staff channel must never reach the model.
-  if (!isPublicChannel(channel)) return { skipped: "private" };
-
-  const [latest, pins] = await Promise.all([
-    channel.messages.fetch({ limit: LATEST_POSTS_PER_CHANNEL }),
-    channel.messages.fetchPins(),
-  ]);
-  const pinnedIds = new Set(pins.items.map((pin) => pin.message.id));
-  const byId = new Map<string, Message>();
-  for (const message of [...latest.values(), ...pins.items.map((pin) => pin.message)]) {
-    byId.set(message.id, message);
-  }
-  const posts: KnowledgePost[] = [];
-  for (const message of byId.values()) {
-    if (!(await isTrustedAuthor(message, channel, client, officersRoleId))) continue;
-    const text = readableText(message, channel, client);
-    if (text.trim() === "") continue;
-    posts.push({
-      channelName: channel.name,
-      createdAt: message.createdTimestamp,
-      text,
-      pinned: pinnedIds.has(message.id),
-    });
-  }
-  return { posts };
-}
-
-export interface KnowledgeChannel {
-  // The config name, e.g. `bulletin`, used in logs.
+interface KnowledgeChannel {
   readonly name: string;
   readonly id: string;
 }
 
-export interface SaseKnowledgeCacheOptions {
+interface SaseKnowledgeCacheOptions {
   readonly facts: string;
   readonly client: Client;
   readonly channels: readonly KnowledgeChannel[];
@@ -205,8 +126,8 @@ export class SaseKnowledgeCache {
     return this.knowledge;
   }
 
-  // Each channel is read on its own: one that fails keeps its last posts, one that is missing or
-  // private loses them.
+  // Each channel is read on its own: one that fails keeps its last posts, one that is deleted,
+  // hidden or private loses them.
   async refresh(): Promise<void> {
     const { client, channels, officersRoleId, logger } = this.options;
     await Promise.all(
@@ -221,7 +142,13 @@ export class SaseKnowledgeCache {
           });
           return;
         }
-        if ("skipped" in read) {
+        if ("unreachable" in read) {
+          this.postsByChannel.delete(channel.name);
+          logger.warn("Skipped a SASE knowledge channel", {
+            channel: channel.name,
+            code: read.unreachable,
+          });
+        } else if ("skipped" in read) {
           this.postsByChannel.delete(channel.name);
           logger.warn("Skipped a SASE knowledge channel", {
             channel: channel.name,
@@ -245,14 +172,10 @@ export function nextKnowledgeRefresh(after: Date): OneOffJob {
   return { kind: REFRESH_JOB, key: `${REFRESH_JOB}:${runAt.toISOString().slice(0, 16)}Z`, runAt };
 }
 
-export type SaseKnowledgeSetup = Required<ModuleSetup> & {
-  readonly knowledge: SaseKnowledgeCache;
-};
-
 export async function setUpSaseKnowledge(
   { client, config, db, logger }: BotContext,
   now: Date = new Date(),
-): Promise<SaseKnowledgeSetup> {
+): Promise<Required<ModuleSetup> & { readonly knowledge: SaseKnowledgeCache }> {
   const { announcements, bulletin, forms } = config.channels;
   const knowledge = new SaseKnowledgeCache({
     facts: await loadSaseFacts(),

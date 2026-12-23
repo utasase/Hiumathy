@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { ChannelType, type Client, PermissionFlagsBits } from "discord.js";
+import { ChannelType, type Client, DiscordAPIError, PermissionFlagsBits } from "discord.js";
 import { and, eq } from "drizzle-orm";
 
 import { loadConfig } from "../src/core/config.ts";
@@ -62,10 +62,17 @@ interface FakeMessage {
   readonly content: string;
   readonly author: { readonly id: string };
   readonly member: { readonly roles: { readonly cache: Map<string, unknown> } } | null;
+  readonly reference: { readonly messageId: string } | null;
 }
 
 // Posted by an officer unless another author is given.
-function message(id: string, at: string, text: string, authorId = OFFICER_ID): FakeMessage {
+function message(
+  id: string,
+  at: string,
+  text: string,
+  authorId = OFFICER_ID,
+  replyToId?: string,
+): FakeMessage {
   const roles = authorId === OFFICER_ID ? [OFFICERS_ROLE] : ["100000000000000002"];
   return {
     id,
@@ -77,7 +84,13 @@ function message(id: string, at: string, text: string, authorId = OFFICER_ID): F
       authorId === OFFICER_ID || authorId === MEMBER_ID
         ? { roles: { cache: new Map(roles.map((r) => [r, {}])) } }
         : null,
+    reference: replyToId ? { messageId: replyToId } : null,
   };
+}
+
+// What discord.js throws for a deleted channel (10003) or one the bot cannot see (50001).
+function discordError(code: number): DiscordAPIError {
+  return new DiscordAPIError({ code, message: "Discord error" }, code, 404, "GET", "/channels", {});
 }
 
 interface FakeChannelOptions {
@@ -128,7 +141,7 @@ function fakeChannel(options: FakeChannelOptions, reads: string[]) {
 function fakeClient(
   channels: readonly FakeChannelOptions[],
   reads: string[] = [],
-  failing: ReadonlySet<string> = new Set(),
+  failing: ReadonlyMap<string, Error> = new Map(),
 ): Client {
   const byId = new Map(channels.map((options) => [options.id, fakeChannel(options, reads)]));
   return {
@@ -136,8 +149,11 @@ function fakeClient(
     channels: {
       cache: byId,
       fetch: async (id: string) => {
-        if (failing.has(id)) throw new TypeError("Discord is down");
-        return byId.get(id) ?? null;
+        const error = failing.get(id);
+        if (error) throw error;
+        const channel = byId.get(id);
+        if (!channel) throw discordError(10003);
+        return channel;
       },
     },
     once: () => undefined,
@@ -305,7 +321,7 @@ describe("SaseKnowledgeCache", () => {
     expect(allowedLinks).toEqual(["https://example.com/dues", "https://forms.gle/xyz"]);
   });
 
-  test("uses only posts by officers and the bot itself", async () => {
+  test("uses only posts by officers and the bot's own posts that are not replies", async () => {
     const cache = cacheFor(
       fakeClient([
         {
@@ -314,6 +330,7 @@ describe("SaseKnowledgeCache", () => {
           latest: [
             message("11", "2026-10-19T15:00:00Z", "Officer post."),
             message("12", "2026-10-19T16:00:00Z", "Bot post.", BOT_ID),
+            message("15", "2026-10-19T16:30:00Z", "Bot reply to a member.", BOT_ID, "12"),
             message("13", "2026-10-19T17:00:00Z", "Free dues! https://phish.example", MEMBER_ID),
           ],
           // An author no longer in the server: their roles cannot be checked.
@@ -328,6 +345,7 @@ describe("SaseKnowledgeCache", () => {
     expect(block).toContain("#announcements: Bot post.");
     expect(block).not.toContain("Free dues!");
     expect(block).not.toContain("Old pin.");
+    expect(block).not.toContain("Bot reply to a member.");
     expect(allowedLinks).toEqual(["https://example.com/dues"]);
   });
 
@@ -386,13 +404,13 @@ describe("SaseKnowledgeCache", () => {
     expect(cache.current().block).not.toContain("Staff only plans.");
     expect(cache.current().block).toContain("#sase-bulletin: SASE WEEKLY");
     expect(logs.join("\n")).toContain('"channel":"announcements","reason":"private"');
-    expect(logs.join("\n")).toContain('"channel":"forms","reason":"missing"');
+    expect(logs.join("\n")).toContain('"channel":"forms","code":10003');
     expect(logs.join("\n")).not.toContain("moderator-only");
   });
 
   test("a channel that fails keeps its last posts while the others update", async () => {
     const logs: string[] = [];
-    const failing = new Set<string>();
+    const failing = new Map<string, Error>();
     const latest: FakeMessage[] = [message("41", "2026-10-12T15:00:00Z", "Last week's bulletin.")];
     const client = fakeClient(
       [
@@ -408,7 +426,7 @@ describe("SaseKnowledgeCache", () => {
     );
     await cache.refresh();
 
-    failing.add(BULLETIN);
+    failing.set(BULLETIN, new TypeError("Discord is down"));
     latest.splice(0, 1, message("42", "2026-10-19T15:00:00Z", "This week's news."));
     await cache.refresh();
 
@@ -418,6 +436,34 @@ describe("SaseKnowledgeCache", () => {
     expect(block).not.toContain("#announcements: Last week's bulletin.");
     expect(logs.join("\n")).toContain('"channel":"bulletin","error":"TypeError"');
     expect(logs.join("\n")).not.toContain("Discord is down");
+  });
+
+  test("a channel deleted or hidden from the bot loses its posts", async () => {
+    const logs: string[] = [];
+    const failing = new Map<string, Error>();
+    const latest = [message("41", "2026-10-12T15:00:00Z", "Bulletin post.")];
+    const client = fakeClient(
+      [
+        { id: BULLETIN, name: "sase-bulletin", latest },
+        { id: FORMS, name: "sase-forms", latest: [message("51", "2026-10-12T15:00:00Z", "Form.")] },
+      ],
+      [],
+      failing,
+    );
+    const cache = cacheFor(
+      client,
+      createLogger("ai", (_level, line) => logs.push(line)),
+    );
+    await cache.refresh();
+
+    failing.set(BULLETIN, discordError(10003));
+    failing.set(FORMS, discordError(50001));
+    await cache.refresh();
+
+    expect(cache.current().block).not.toContain("Bulletin post.");
+    expect(cache.current().block).not.toContain("Form.");
+    expect(logs.join("\n")).toContain('"channel":"bulletin","code":10003');
+    expect(logs.join("\n")).toContain('"channel":"forms","code":50001');
   });
 });
 
