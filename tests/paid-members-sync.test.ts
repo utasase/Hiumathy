@@ -121,6 +121,16 @@ function sheet(...members: Member[]): unknown[][] {
   return [HEADER, ...members.map(sheetRow)];
 }
 
+// `count` year members with made-up MavIDs and emails.
+function members(count: number): Member[] {
+  return Array.from({ length: count }, (_, i) => ({
+    name: `Member ${i}`,
+    mavId: 1000000100 + i,
+    email: `member${i}@example.com`,
+    column: "year" as const,
+  }));
+}
+
 function pem(der: ArrayBuffer, label: string): string {
   const base64 = Buffer.from(der).toString("base64");
   const lines = base64.match(/.{1,64}/g) ?? [];
@@ -410,17 +420,63 @@ describe.skipIf(!hasTestDatabase)("paid-member sync (real Postgres)", () => {
     );
   });
 
-  test("a sheet with no paid rows left empties the list", async () => {
-    sheetValues = sheet(ALEX);
+  test("refuses a sheet that would leave no members and keeps the list", async () => {
+    sheetValues = sheet(...members(10));
     await runSync();
     sheetValues = sheet();
 
+    await expect(runSync()).rejects.toThrow("the new sheet would drop most members");
+
+    expect(await paid({ email: "member0@example.com" })).toBe(true);
+    expect(await actionRows()).toEqual([
+      { actorId: BOT_ID, action: "paid_members.sync", targetId: "2026-27" },
+      { actorId: BOT_ID, action: "paid_members.sync_failed", targetId: "2026-27" },
+    ]);
+    expect(posted[1]?.content).toBe(
+      "Paid-member sync for 2026-27 failed: the new sheet would drop most members " +
+        "(10 rows now, 0 on the sheet). Kept the previous list.",
+    );
+  });
+
+  test("refuses a drop to fewer than half the rows and keeps the list", async () => {
+    sheetValues = sheet(...members(10));
+    await runSync();
+    sheetValues = sheet(...members(4));
+
+    await expect(runSync()).rejects.toThrow("the new sheet would drop most members");
+
+    expect(await paid({ email: "member9@example.com" })).toBe(true);
+    expect(posted[1]?.content).toBe(
+      "Paid-member sync for 2026-27 failed: the new sheet would drop most members " +
+        "(10 rows now, 4 on the sheet). Kept the previous list.",
+    );
+  });
+
+  test("allows a drop to exactly half the rows", async () => {
+    sheetValues = sheet(...members(10));
+    await runSync();
+    sheetValues = sheet(...members(5));
+
     await runSync();
 
-    expect(await paid({ email: ALEX.email })).toBe(false);
-    expect(posted[1]?.content).toStartWith(
-      "Paid-member sync for 2026-27: 0 rows saved, 0 added and 1 removed.",
+    expect(await paid({ email: "member9@example.com" })).toBe(false);
+    expect(await paid({ email: "member4@example.com" })).toBe(true);
+    expect(posted[1]?.content).toBe(
+      "Paid-member sync for 2026-27: 5 rows saved, 0 added and 5 removed.",
     );
+  });
+
+  test("allows any size onto an empty list", async () => {
+    sheetValues = sheet();
+    await runSync();
+    sheetValues = sheet(ALEX);
+    await runSync();
+
+    expect(await paid({ email: ALEX.email })).toBe(true);
+    expect(posted.map((post) => post.content)).toEqual([
+      "Paid-member sync for 2026-27: 0 rows saved, 0 added and 0 removed.",
+      "Paid-member sync for 2026-27: 1 row saved, 1 added and 0 removed.",
+    ]);
   });
 
   test("rows in an unexpected shape keep yesterday's list", async () => {
@@ -494,19 +550,49 @@ describe.skipIf(!hasTestDatabase)("paid-member sync (real Postgres)", () => {
     );
   });
 
-  test("schedules one daily sync at the next 5:00 in Chicago across restarts", async () => {
+  test("queues one sync at startup and one daily at 5:00 in Chicago across restarts", async () => {
     await paidMembersSetup(contextFor(), NOW);
+    // A restart later the same day queues neither again.
     await paidMembersSetup(contextFor(), new Date(NOW.getTime() + 60 * 60_000));
 
     const jobs = await database.db
-      .select({ key: scheduledJobs.key, runAt: scheduledJobs.runAt, repeat: scheduledJobs.repeat })
-      .from(scheduledJobs);
+      .select({
+        kind: scheduledJobs.kind,
+        key: scheduledJobs.key,
+        runAt: scheduledJobs.runAt,
+        repeat: scheduledJobs.repeat,
+      })
+      .from(scheduledJobs)
+      .orderBy(scheduledJobs.runAt);
     expect(jobs).toEqual([
       {
+        kind: "paid-members-sync",
+        key: "paid-members-sync:startup:2026-10-19",
+        runAt: NOW,
+        repeat: null,
+      },
+      {
+        kind: "paid-members-sync",
         key: "paid-members-sync:2026-10-20",
         runAt: new Date("2026-10-20T10:00:00.000Z"),
         repeat: "daily",
       },
+    ]);
+  });
+
+  test("a startup on a new day queues a new startup sync", async () => {
+    await paidMembersSetup(contextFor(), NOW);
+    await paidMembersSetup(contextFor(), new Date(NOW.getTime() + 24 * 60 * 60_000));
+
+    const keys = await database.db
+      .select({ key: scheduledJobs.key })
+      .from(scheduledJobs)
+      .orderBy(scheduledJobs.key);
+    expect(keys.map((job) => job.key)).toEqual([
+      "paid-members-sync:2026-10-20",
+      "paid-members-sync:2026-10-21",
+      "paid-members-sync:startup:2026-10-19",
+      "paid-members-sync:startup:2026-10-20",
     ]);
   });
 

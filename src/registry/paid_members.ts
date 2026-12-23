@@ -60,6 +60,15 @@ interface ParsedSheet {
   readonly outsideSchoolYearRows: number;
 }
 
+// A sync that would leave no members, or fewer than half, is more likely a broken sheet than
+// real departures. Its message holds only counts.
+class SyncRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SyncRefusedError";
+  }
+}
+
 // Names only the column: the sheet's cells hold personal data.
 export class SheetFormatError extends Error {
   constructor(message: string) {
@@ -103,10 +112,10 @@ function parsePaidDate(cell: unknown): string | null {
   return iso ? isoDate(Number(iso[1]), Number(iso[2]), Number(iso[3])) : null;
 }
 
-// August to December is fall; January to July is spring.
+// July to December pays for fall (July is for the coming fall); January to June for spring.
 function semesterOf(day: string): { coversFrom: string; coversUntil: string } {
   const year = day.slice(0, 4);
-  return Number(day.slice(5, 7)) >= 8
+  return Number(day.slice(5, 7)) >= 7
     ? { coversFrom: `${year}-08-01`, coversUntil: `${year}-12-31` }
     : { coversFrom: `${year}-01-01`, coversUntil: `${year}-07-31` };
 }
@@ -162,8 +171,8 @@ export function parsePaidMemberSheet(
     if (membership === "semester" && !paidOn) {
       undatedSemesterRows++;
     }
-    // ISO dates compare in date order.
-    if (paidOn && (paidOn < wholeYear.coversFrom || paidOn > wholeYear.coversUntil)) {
+    // ISO dates compare in date order. Payments for the year run July to June.
+    if (paidOn && (paidOn < `${startYear}-07-01` || paidOn > `${startYear + 1}-06-30`)) {
       outsideSchoolYearRows++;
     }
     entries.push({
@@ -270,6 +279,12 @@ async function replacePaidMembers(
       .select({ emailHash: paidMembers.emailHash, mavIdHash: paidMembers.mavIdHash })
       .from(paidMembers)
       .where(forYear);
+    if (previous.length > 0 && (rows.length === 0 || rows.length * 2 < previous.length)) {
+      throw new SyncRefusedError(
+        `the new sheet would drop most members (${count(previous.length, "row", "rows")} now, ` +
+          `${rows.length} on the sheet)`,
+      );
+    }
     await tx.delete(paidMembers).where(forYear);
     if (rows.length > 0) {
       await tx.insert(paidMembers).values(rows);
@@ -314,8 +329,9 @@ function summarize(schoolYear: string, saved: SavedCounts, parsed: ParsedSheet):
   return sentences.join(" ");
 }
 
-// Runs whenever the registry module is enabled. The daily run is keyed by its date, so one
-// already queued is kept.
+// Runs whenever the registry module is enabled. Queues a sync for startup, which the scheduler
+// runs once Discord is ready, and the daily one. Both are keyed by date, so a restart the same
+// day queues neither again.
 export async function paidMembersSetup(
   { client, config, db, logger }: BotContext,
   now: Date = new Date(),
@@ -328,6 +344,11 @@ export async function paidMembersSetup(
     );
     return {};
   }
+  await schedule(db, {
+    kind: PAID_MEMBERS_SYNC_JOB,
+    key: `${PAID_MEMBERS_SYNC_JOB}:startup:${chicagoDate(now)}`,
+    runAt: now,
+  });
   await schedule(db, {
     kind: PAID_MEMBERS_SYNC_JOB,
     runAt: nextChicagoTime(now, SYNC_HOUR),
@@ -352,7 +373,9 @@ export async function paidMembersSetup(
           // Nothing was replaced, so yesterday's list stays. Our own errors name only what
           // failed; any other error's message could hold personal data.
           const reason =
-            err instanceof SheetReadError || err instanceof SheetFormatError
+            err instanceof SheetReadError ||
+            err instanceof SheetFormatError ||
+            err instanceof SyncRefusedError
               ? err.message
               : "unexpected error";
           logger.error("Paid-member sync failed", { reason });

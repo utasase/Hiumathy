@@ -68,6 +68,7 @@ function row(fields: Row): unknown[] {
 
 const FALL_2026 = { coversFrom: "2026-08-01", coversUntil: "2026-12-31" };
 const SPRING_2027 = { coversFrom: "2027-01-01", coversUntil: "2027-07-31" };
+const FALL_2027 = { coversFrom: "2027-08-01", coversUntil: "2027-12-31" };
 const SCHOOL_YEAR_2026_27 = { coversFrom: "2026-08-01", coversUntil: "2027-07-31" };
 
 describe("parsePaidMemberSheet", () => {
@@ -150,7 +151,7 @@ describe("parsePaidMemberSheet", () => {
         row({ date: FEB_3_2027, name: "Spring Serial", mavId: 1000000006, semester: 15 }),
         row({ date: "12/31/2026", name: "Fall Text", mavId: 1000000007, semester: 15 }),
         row({ date: "1/2/2027", name: "Spring Text", mavId: 1000000008, semester: 15 }),
-        row({ date: "2027-07-31", name: "Spring Iso", mavId: 1000000009, semester: 15 }),
+        row({ date: "2027-06-30", name: "Spring Iso", mavId: 1000000009, semester: 15 }),
       ],
       SYNCED_ON,
       "2026-27",
@@ -161,7 +162,7 @@ describe("parsePaidMemberSheet", () => {
       ["Spring Serial", "2027-02-03", SPRING_2027.coversFrom],
       ["Fall Text", "2026-12-31", FALL_2026.coversFrom],
       ["Spring Text", "2027-01-02", SPRING_2027.coversFrom],
-      ["Spring Iso", "2027-07-31", SPRING_2027.coversFrom],
+      ["Spring Iso", "2027-06-30", SPRING_2027.coversFrom],
     ]);
     expect(parsed.entries.map((entry) => entry.coversUntil)).toEqual([
       FALL_2026.coversUntil,
@@ -169,6 +170,27 @@ describe("parsePaidMemberSheet", () => {
       FALL_2026.coversUntil,
       SPRING_2027.coversUntil,
       SPRING_2027.coversUntil,
+    ]);
+  });
+
+  test("a semester paid in July covers the coming fall", () => {
+    const parsed = parsePaidMemberSheet(
+      [
+        HEADER,
+        row({ date: "6/30/2027", name: "June 30", mavId: 1000000023, semester: 15 }),
+        row({ date: "7/1/2027", name: "July 1", mavId: 1000000024, semester: 15 }),
+        row({ date: "7/31/2027", name: "July 31", mavId: 1000000025, semester: 15 }),
+      ],
+      SYNCED_ON,
+      "2027-28",
+    );
+
+    expect(
+      parsed.entries.map((entry) => [entry.name, entry.coversFrom, entry.coversUntil]),
+    ).toEqual([
+      ["June 30", SPRING_2027.coversFrom, SPRING_2027.coversUntil],
+      ["July 1", FALL_2027.coversFrom, FALL_2027.coversUntil],
+      ["July 31", FALL_2027.coversFrom, FALL_2027.coversUntil],
     ]);
   });
 
@@ -247,10 +269,13 @@ describe("parsePaidMemberSheet", () => {
     const parsed = parsePaidMemberSheet(
       [
         HEADER,
-        row({ date: "7/31/2026", name: "Day Before", mavId: 1000000018, year: 20 }),
-        row({ date: "8/1/2026", name: "First Day", mavId: 1000000019, year: 20 }),
-        row({ date: "7/31/2027", name: "Last Day", mavId: 1000000020, semester: 15 }),
-        row({ date: "8/1/2027", name: "Day After", mavId: 1000000021, semester: 15 }),
+        // July payments are for the coming fall, so the year's payments run July to June.
+        row({ date: "6/30/2026", name: "Day Before", mavId: 1000000018, year: 20 }),
+        row({ date: "7/1/2026", name: "First Day", mavId: 1000000019, year: 20 }),
+        row({ date: "7/31/2026", name: "July", mavId: 1000000026, year: 20 }),
+        row({ date: "6/30/2027", name: "Last Day", mavId: 1000000020, semester: 15 }),
+        row({ date: "7/1/2027", name: "Day After", mavId: 1000000021, semester: 15 }),
+        row({ date: "8/1/2027", name: "Next Fall", mavId: 1000000027, semester: 15 }),
         row({ date: "", name: "Undated", mavId: 1000000022, year: 20 }),
         row({ date: "1/1/2020", name: "Not Saved", year: 20 }),
       ],
@@ -258,8 +283,8 @@ describe("parsePaidMemberSheet", () => {
       "2026-27",
     );
 
-    expect(parsed.entries).toHaveLength(5);
-    expect(parsed.outsideSchoolYearRows).toBe(2);
+    expect(parsed.entries).toHaveLength(7);
+    expect(parsed.outsideSchoolYearRows).toBe(3);
   });
 
   test("rejects a sheet missing a needed column, naming the column", () => {
