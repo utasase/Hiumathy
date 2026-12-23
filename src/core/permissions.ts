@@ -1,3 +1,5 @@
+import type { APIInteractionGuildMember, GuildMember } from "discord.js";
+
 // Every check takes role IDs from config (never role names), so renaming a role can't grant access.
 
 export function isOfficer(actorRoleIds: readonly string[], officerRoleId: string): boolean {
@@ -32,4 +34,11 @@ export function canApprovePoints(
   creditedUserIds: readonly string[],
 ): boolean {
   return isOfficer(actorRoleIds, officerRoleId) && !isCredited(actorId, creditedUserIds);
+}
+
+// An interaction's member is a cached GuildMember or, when uncached, the raw API member.
+export function memberRoleIds(member: GuildMember | APIInteractionGuildMember | null): string[] {
+  if (!member) return [];
+  const { roles } = member;
+  return Array.isArray(roles) ? roles : [...roles.cache.keys()];
 }
