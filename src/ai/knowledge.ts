@@ -7,6 +7,7 @@ import { chicagoDate, nextChicagoTime, type OneOffJob, schedule } from "../core/
 
 import { sanitizeChatText } from "./context.ts";
 import { type ChannelRead, readChannel } from "./knowledge-source.ts";
+import { readPromptFile } from "./prompt-file.ts";
 
 const REFRESH_JOB = "sase-knowledge";
 const RESEED_JOB = "sase-knowledge-reseed";
@@ -37,7 +38,7 @@ export interface SaseKnowledge {
 }
 
 export async function loadSaseFacts(): Promise<string> {
-  return (await Bun.file(FACTS_PATH).text()).trim();
+  return readPromptFile(FACTS_PATH);
 }
 
 function count(text: string, char: string): number {
