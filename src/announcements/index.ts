@@ -5,8 +5,13 @@ import type { BotModule } from "../core/module.ts";
 import { draftedAnnouncements } from "../core/schema.ts";
 
 import {
+  APPROVAL_BUTTON_PREFIX,
+  CANCEL_BUTTON_PREFIX,
+  CHANNEL_SELECT_PREFIX,
+  CONFIRM_BUTTON_PREFIX,
   handleAnnouncementChannelSelect,
   handleApprovalButton,
+  handleCancelAnnouncement,
   handleConfirmAnnouncement,
   handleDraftEdited,
   handleSubmitDraftCommand,
@@ -56,9 +61,9 @@ export const announcementsModule: BotModule = {
       });
     });
 
-    client.on(Events.InteractionCreate, (interaction) => {
-      const officersRoleId = config.roles.officers;
+    const officersRoleId = config.roles.officers;
 
+    client.on(Events.InteractionCreate, (interaction) => {
       const onError = (label: string) => (error: unknown) => {
         logger.error(label, {
           error: error instanceof Error ? error.message : String(error),
@@ -68,29 +73,6 @@ export const announcementsModule: BotModule = {
       if (interaction.isMessageContextMenuCommand()) {
         void handleSubmitDraftCommand(interaction, officersRoleId, db).catch(
           onError("Failed to handle submit-draft command"),
-        );
-        return;
-      }
-
-      if (interaction.isButton()) {
-        void (async () => {
-          if (await handleApprovalButton(interaction, officersRoleId, db)) {
-            return;
-          }
-          await handleConfirmAnnouncement(
-            interaction,
-            officersRoleId,
-            db,
-            logger,
-            config.channels.actionLog,
-          );
-        })().catch(onError("Failed to handle announcement button"));
-        return;
-      }
-
-      if (interaction.isChannelSelectMenu()) {
-        void handleAnnouncementChannelSelect(interaction, officersRoleId, db).catch(
-          onError("Failed to handle announcement channel selection"),
         );
       }
     });
@@ -110,5 +92,30 @@ export const announcementsModule: BotModule = {
     });
 
     logger.info("Announcements module registered");
+
+    return {
+      buttons: {
+        [APPROVAL_BUTTON_PREFIX]: (interaction) =>
+          handleApprovalButton(interaction, officersRoleId, db),
+        [CONFIRM_BUTTON_PREFIX]: (interaction) =>
+          handleConfirmAnnouncement(
+            interaction,
+            officersRoleId,
+            db,
+            logger,
+            config.channels.actionLog,
+          ),
+        [CANCEL_BUTTON_PREFIX]: handleCancelAnnouncement,
+      },
+      menus: {
+        [CHANNEL_SELECT_PREFIX]: async (interaction) => {
+          // MenuHandler covers every select-menu type; this one is a channel menu.
+          if (!interaction.isChannelSelectMenu()) {
+            throw new Error("expected a channel menu");
+          }
+          await handleAnnouncementChannelSelect(interaction, officersRoleId, db);
+        },
+      },
+    };
   },
 };

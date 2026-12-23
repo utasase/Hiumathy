@@ -5,9 +5,10 @@ import type { ButtonInteraction, Client, MessageContextMenuCommandInteraction } 
 import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sql";
 
+import { registerEnabledModules } from "../src/core/bot.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { type DatabaseHandle, openDatabase, runMigrations } from "../src/core/db.ts";
-import { createLogger } from "../src/core/logger.ts";
+import { createLogger, type LogWriter } from "../src/core/logger.ts";
 import * as schema from "../src/core/schema.ts";
 
 import {
@@ -342,11 +343,10 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
     expect((await row())?.status).toBe("pending");
   });
 
-  test("the registered module posts approvals to the configured log channel", async () => {
-    const { logChannel, confirmInteraction } = await setup();
+  /** Registers announcements the way the bot does at startup, on a fresh client. */
+  async function startAnnouncements(logWriter: LogWriter = () => {}) {
     const client = new EventEmitter();
-    await announcementsModule.register({
-      client: client as unknown as Client,
+    await registerEnabledModules({
       config: loadConfig({
         HIUMATHY_TOKEN: "fake-token",
         DATABASE_URL: "postgres://postgres:postgres@localhost:5432/hiumathy",
@@ -358,20 +358,137 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
         ANNOUNCEMENTS_CHANNEL_ID: "100000000000000004",
         ANNOUNCEMENT_SCREENING_CHANNEL_ID: "100000000000000005",
         HOUSE_ROLE_IDS: "pokemon:100000000000000010",
+        ENABLED_MODULES: "announcements",
       }),
-      db: handle.db,
-      logger,
+      modules: [announcementsModule],
+      client: client as unknown as Client,
+      database: handle,
+      logWriter,
     });
+    return client;
+  }
+
+  const asButton = (interaction: object) => ({
+    ...interaction,
+    isMessageContextMenuCommand: () => false,
+    isButton: () => true,
+    isAnySelectMenu: () => false,
+    isChannelSelectMenu: () => false,
+  });
+
+  const customIdOf = (options: unknown): string => {
+    const [row] = (options as { components: { toJSON(): unknown }[] }).components;
+    const json = row?.toJSON() as { components: { custom_id: string }[] };
+    return json.components[0]?.custom_id ?? "";
+  };
+
+  test("a button created before a restart still works after it", async () => {
+    const { draftId, logChannel, confirmInteraction, row } = await setup();
+
+    // Instance A posts the real Approve button under a draft in the screening channel.
+    const beforeRestart = await startAnnouncements();
+    const prompted = Promise.withResolvers<unknown>();
+    beforeRestart.emit("messageCreate", {
+      id: draftId,
+      author: { id: AUTHOR, bot: false },
+      channelId: "100000000000000005",
+      content: "Meeting today ".repeat(20),
+      mentions: { everyone: false, has: () => false },
+      reply: async (options: unknown) => {
+        prompted.resolve(options);
+        return { id: "100000000000000012" };
+      },
+    });
+    const approveId = customIdOf(await prompted.promise);
+    expect(approveId).toBe(`announcement:approve:${draftId}`);
+
+    // Instance B, on the same database, handles the whole flow from that button.
+    const afterRestart = await startAnnouncements();
+    const approved = Promise.withResolvers<unknown>();
+    afterRestart.emit(
+      "interactionCreate",
+      asButton({
+        customId: approveId,
+        guildId: "100000000000000003",
+        member: { roles: [OFFICER_ROLE] },
+        message: { id: "100000000000000012", embeds: [] },
+        reply: async (options: unknown) => approved.resolve(options),
+      }),
+    );
+    const selectId = customIdOf(await approved.promise);
+
+    const selected = Promise.withResolvers<unknown>();
+    afterRestart.emit("interactionCreate", {
+      customId: selectId,
+      guildId: "100000000000000003",
+      member: { roles: [OFFICER_ROLE] },
+      values: ["100000000000000011"],
+      update: async (options: unknown) => selected.resolve(options),
+      isMessageContextMenuCommand: () => false,
+      isButton: () => false,
+      isAnySelectMenu: () => true,
+      isChannelSelectMenu: () => true,
+    });
+    const confirmId = customIdOf(await selected.promise);
 
     const { interaction, replied } = confirmInteraction();
-    client.emit("interactionCreate", {
-      ...interaction,
-      isMessageContextMenuCommand: () => false,
-      isButton: () => true,
-    });
+    afterRestart.emit("interactionCreate", asButton({ ...interaction, customId: confirmId }));
 
     expect(await replied).toBe("Announcement successfully published to <#100000000000000011>!");
+    expect((await row())?.status).toBe("published");
     expect(logChannel.send).toHaveBeenCalledTimes(1);
+  });
+
+  test("Cancel clears the confirmation prompt", async () => {
+    const bot = await startAnnouncements();
+
+    const updated = Promise.withResolvers<unknown>();
+    bot.emit(
+      "interactionCreate",
+      asButton({
+        customId: "announcement:cancel:",
+        update: async (options: unknown) => updated.resolve(options),
+      }),
+    );
+
+    expect(await updated.promise).toEqual({
+      content: "Announcement posting canceled.",
+      components: [],
+    });
+  });
+
+  test("a menu of another type under the channel menu's prefix is logged", async () => {
+    const logged = Promise.withResolvers<string>();
+    const bot = await startAnnouncements((_level, line) => {
+      if (line.includes("Button or menu handler failed")) logged.resolve(line);
+    });
+
+    bot.emit("interactionCreate", {
+      customId: "announcement:select-channel:100000000000000010:100000000000000012",
+      isMessageContextMenuCommand: () => false,
+      isButton: () => false,
+      isAnySelectMenu: () => true,
+      isChannelSelectMenu: () => false,
+    });
+
+    expect(await logged.promise).toEndWith(
+      'Button or menu handler failed {"prefix":"announcement:select-channel:","error":"Error"}',
+    );
+  });
+
+  test("after a restart, a button for an already-published draft changes nothing", async () => {
+    const { channel, confirm, confirmInteraction, row, logEntries } = await setup();
+    await confirm();
+    const before = await row();
+    const afterRestart = await startAnnouncements();
+
+    const { interaction, replied } = confirmInteraction("100000000000000041");
+    afterRestart.emit("interactionCreate", asButton(interaction));
+
+    expect(await replied).toBe(`Already handled by <@${APPROVER}>`);
+    expect(await row()).toEqual(before);
+    expect(await logEntries()).toHaveLength(1);
+    expect(channel.send).toHaveBeenCalledTimes(1);
   });
 
   test("a later second approval changes nothing", async () => {
