@@ -70,8 +70,12 @@ function testConfig(databaseUrl: string) {
 }
 
 // Stands in for the database when a test needs no rows, or a database that fails.
+// `insert` lets the registered module queue its SASE knowledge jobs.
 function fakeDatabase(transaction: () => Promise<void>): Database {
-  return { transaction } as unknown as Database;
+  const insert = () => ({
+    values: () => ({ onConflictDoNothing: () => ({ returning: async () => [] }) }),
+  });
+  return { transaction, insert } as unknown as Database;
 }
 
 function capturingLogger() {
