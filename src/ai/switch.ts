@@ -31,55 +31,73 @@ async function isOffEverywhere(db: Database | Transaction): Promise<boolean> {
   return rows.length > 0;
 }
 
-// "on all" lifts only the server-wide off; channels turned off one by one stay off. Returns
-// whether the AI is still off everywhere, read in the same transaction as the change.
+interface SwitchResult {
+  readonly changed: boolean;
+  readonly offEverywhere: boolean;
+}
+
+// "on all" lifts only the server-wide off; channels turned off one by one stay off. A switch
+// that changes no row is not an officer action, so it is not logged.
 async function setSwitch(
   db: Database,
   actorId: string,
   scope: string,
   on: boolean,
-): Promise<boolean> {
+): Promise<SwitchResult> {
   return db.transaction(async (tx) => {
-    if (on) {
-      await tx.delete(aiOff).where(eq(aiOff.scope, scope));
-    } else {
-      await tx.insert(aiOff).values({ scope }).onConflictDoNothing();
+    const changedRows = on
+      ? await tx.delete(aiOff).where(eq(aiOff.scope, scope)).returning({ scope: aiOff.scope })
+      : await tx
+          .insert(aiOff)
+          .values({ scope })
+          .onConflictDoNothing()
+          .returning({ scope: aiOff.scope });
+    const changed = changedRows.length > 0;
+    if (changed) {
+      await recordAction(tx, { actorId, action: on ? "ai.on" : "ai.off", targetId: scope });
     }
-    await recordAction(tx, { actorId, action: on ? "ai.on" : "ai.off", targetId: scope });
-    return isOffEverywhere(tx);
+    return { changed, offEverywhere: await isOffEverywhere(tx) };
   });
 }
 
-function confirmation(
-  on: boolean,
-  everywhere: boolean,
-  offEverywhere: boolean,
-  channelId: string,
-): string {
+interface Confirmation extends SwitchResult {
+  readonly on: boolean;
+  readonly everywhere: boolean;
+  readonly channelId: string;
+}
+
+function confirmation({ on, everywhere, changed, offEverywhere, channelId }: Confirmation): string {
+  const state = on ? "on" : "off";
+  const now = changed ? "now" : "already";
   if (everywhere) {
+    if (!changed) return `Hiumathy is already ${state} everywhere.`;
     return on
       ? "Hiumathy is back on everywhere, except channels turned off one by one."
       : "Hiumathy is now off everywhere.";
   }
   if (on && offEverywhere) {
     return (
-      `Hiumathy is now on in <#${channelId}>, but it is still off everywhere. ` +
+      `Hiumathy is ${now} on in <#${channelId}>, but it is still off everywhere. ` +
       "Use `/hiumathy on all: True` to turn it back on."
     );
   }
-  return `Hiumathy is now ${on ? "on" : "off"} in <#${channelId}>.`;
+  return `Hiumathy is ${now} ${state} in <#${channelId}>.`;
 }
 
-function errorType(error: unknown): string {
+export function errorType(error: unknown): string {
   return error instanceof Error ? error.name : typeof error;
+}
+
+export interface HiumathyCommandContext {
+  readonly officerRoleId: string;
+  readonly actionLogChannelId: string;
+  readonly db: Database;
+  readonly logger: Logger;
 }
 
 export async function handleHiumathyCommand(
   interaction: ChatInputCommandInteraction,
-  officerRoleId: string,
-  db: Database,
-  logger: Logger,
-  actionLogChannelId: string,
+  { officerRoleId, actionLogChannelId, db, logger }: HiumathyCommandContext,
 ): Promise<void> {
   if (interaction.commandName !== HIUMATHY_COMMAND_NAME) return;
 
@@ -101,14 +119,9 @@ export async function handleHiumathyCommand(
   const everywhere = interaction.options.getBoolean("all") === true;
   const channelId = answerChannelId(channel);
 
-  let offEverywhere: boolean;
+  let result: SwitchResult;
   try {
-    offEverywhere = await setSwitch(
-      db,
-      interaction.user.id,
-      everywhere ? EVERYWHERE : channelId,
-      on,
-    );
+    result = await setSwitch(db, interaction.user.id, everywhere ? EVERYWHERE : channelId, on);
   } catch (error) {
     // Only the type: a database error message can carry connection details.
     logger.error("Failed to save the AI switch", { error: errorType(error) });
@@ -118,17 +131,23 @@ export async function handleHiumathyCommand(
     return;
   }
 
+  const content = confirmation({ ...result, on, everywhere, channelId });
+  if (!result.changed) {
+    await interaction.editReply({ content });
+    return;
+  }
+
   const where = everywhere ? "everywhere" : `in <#${channelId}>`;
-  const results = await Promise.allSettled([
-    interaction.editReply({ content: confirmation(on, everywhere, offEverywhere, channelId) }),
+  const followUps = await Promise.allSettled([
+    interaction.editReply({ content }),
     postAction(interaction.client, actionLogChannelId, {
       content: `<@${interaction.user.id}> turned Hiumathy ${on ? "on" : "off"} ${where}.`,
     }),
   ]);
-  for (const result of results) {
-    if (result.status === "rejected") {
+  for (const followUp of followUps) {
+    if (followUp.status === "rejected") {
       logger.error("Switched the AI, but a follow-up step failed", {
-        error: errorType(result.reason),
+        error: errorType(followUp.reason),
       });
     }
   }

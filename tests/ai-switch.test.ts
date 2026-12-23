@@ -88,13 +88,12 @@ async function runWith(
   db: Database,
   commandLogger = logger,
 ) {
-  await handleHiumathyCommand(
-    interaction as unknown as ChatInputCommandInteraction,
-    OFFICER_ROLE,
+  await handleHiumathyCommand(interaction as unknown as ChatInputCommandInteraction, {
+    officerRoleId: OFFICER_ROLE,
+    actionLogChannelId: LOG_CHANNEL,
     db,
-    commandLogger,
-    LOG_CHANNEL,
-  );
+    logger: commandLogger,
+  });
 }
 
 describe("/hiumathy without the database", () => {
@@ -119,8 +118,10 @@ describe("/hiumathy without the database", () => {
 
     await runWith(
       interaction,
+      // Fails after recording the step, so the test needs no fake rows.
       fakeDatabase(async () => {
         steps.push("save");
+        throw new Error("stop after saving");
       }),
     );
 
@@ -149,26 +150,6 @@ describe("/hiumathy without the database", () => {
     expect(logChannel.send).not.toHaveBeenCalled();
   });
 
-  test("a failed reply edit still posts to the action log", async () => {
-    const { interaction, logChannel } = command({ subcommand: "off" });
-    interaction.editReply.mockImplementation(async () => {
-      throw new Error("Unknown interaction");
-    });
-    const { errors, errorLogger } = capturingLogger();
-
-    await runWith(
-      interaction,
-      fakeDatabase(async () => {}),
-      errorLogger,
-    );
-
-    expect(logChannel.send).toHaveBeenCalledWith({
-      content: `<@${OFFICER}> turned Hiumathy off in <#${GENERAL}>.`,
-      allowedMentions: { parse: [] },
-    });
-    expect(errors).toHaveLength(1);
-  });
-
   test("the registered module logs an error when handling the command fails", async () => {
     const client = new EventEmitter();
     const { errors, logged, errorLogger } = capturingLogger();
@@ -188,6 +169,8 @@ describe("/hiumathy without the database", () => {
     await logged;
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain("Failed to handle /hiumathy");
+    expect(errors[0]).toContain("Error");
+    expect(errors[0]).not.toContain("Discord is down");
   });
 });
 
@@ -293,9 +276,54 @@ describe.skipIf(!hasTestDatabase)("/hiumathy on and off (real Postgres)", () => 
     expect(await isOn(GENERAL)).toBe(false);
   });
 
+  test("a failed reply edit still posts to the action log", async () => {
+    await reset();
+    const { interaction, logChannel } = command({ subcommand: "off" });
+    interaction.editReply.mockImplementation(async () => {
+      throw new Error("Unknown interaction");
+    });
+    const { errors, errorLogger } = capturingLogger();
+
+    await runWith(interaction, testDb.db, errorLogger);
+
+    expect(logChannel.send).toHaveBeenCalledWith({
+      content: `<@${OFFICER}> turned Hiumathy off in <#${GENERAL}>.`,
+      allowedMentions: { parse: [] },
+    });
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("Switched the AI, but a follow-up step failed");
+    expect(errors[0]).toContain("Error");
+    expect(errors[0]).not.toContain("Unknown interaction");
+  });
+
+  test("a switch that changes nothing says so and logs nothing", async () => {
+    await reset();
+
+    const alreadyOn = await run({ subcommand: "on" });
+    expect(alreadyOn.reply).toEqual({ content: `Hiumathy is already on in <#${GENERAL}>.` });
+    expect(alreadyOn.logChannel.send).not.toHaveBeenCalled();
+
+    const alreadyOnAll = await run({ subcommand: "on", all: true });
+    expect(alreadyOnAll.reply).toEqual({ content: "Hiumathy is already on everywhere." });
+    expect(alreadyOnAll.logChannel.send).not.toHaveBeenCalled();
+    expect(await testDb.db.select().from(actionLog)).toEqual([]);
+
+    await run({ subcommand: "off" });
+    await run({ subcommand: "off", all: true });
+    const alreadyOff = await run({ subcommand: "off" });
+    expect(alreadyOff.reply).toEqual({ content: `Hiumathy is already off in <#${GENERAL}>.` });
+    expect(alreadyOff.logChannel.send).not.toHaveBeenCalled();
+
+    const alreadyOffAll = await run({ subcommand: "off", all: true });
+    expect(alreadyOffAll.reply).toEqual({ content: "Hiumathy is already off everywhere." });
+    expect(alreadyOffAll.logChannel.send).not.toHaveBeenCalled();
+    expect(await testDb.db.select().from(actionLog)).toHaveLength(2);
+  });
+
   test("off all turns the AI off everywhere, and on all keeps per-channel offs", async () => {
     await reset();
     await run({ subcommand: "off", channel: RANDOM_CHANNEL });
+    await run({ subcommand: "off" });
 
     const offAll = await run({ subcommand: "off", all: true });
     expect(offAll.reply).toEqual({
@@ -311,6 +339,14 @@ describe.skipIf(!hasTestDatabase)("/hiumathy on and off (real Postgres)", () => 
         "Use `/hiumathy on all: True` to turn it back on.",
     });
     expect(await isOn(GENERAL)).toBe(false);
+
+    const onAgain = await run({ subcommand: "on" });
+    expect(onAgain.reply).toEqual({
+      content:
+        `Hiumathy is already on in <#${GENERAL}>, but it is still off everywhere. ` +
+        "Use `/hiumathy on all: True` to turn it back on.",
+    });
+    expect(onAgain.logChannel.send).not.toHaveBeenCalled();
 
     const onAll = await run({ subcommand: "on", all: true });
     expect(onAll.reply).toEqual({

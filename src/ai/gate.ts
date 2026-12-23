@@ -40,6 +40,9 @@ export function answerChannelId(channel: {
 
 // A private thread is private even in a public channel: only its members see it.
 export function resolveAnswerChannel(channel: GuildTextBasedChannel): AnswerChannel {
+  // With the parent uncached, the ID still comes from `parentId` but permissions are read from
+  // the thread. That is safe: a thread's `permissionsFor` returns null without its parent, so the
+  // gate stays closed.
   const target = channel.isThread() && channel.parent ? channel.parent : channel;
   const everyoneCanView =
     channel.type !== ChannelType.PrivateThread &&
