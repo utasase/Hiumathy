@@ -1,18 +1,10 @@
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import {
-  type ChatInputCommandInteraction,
-  type Client,
-  Collection,
-  Events,
-  MessageFlags,
-} from "discord.js";
-import { drizzle } from "drizzle-orm/bun-sql";
+import { type ChatInputCommandInteraction, type Client, Events, MessageFlags } from "discord.js";
 
 import { loadConfig } from "../src/core/config.ts";
-import { openDatabase, runMigrations } from "../src/core/db.ts";
+import { type Database, openDatabase, runMigrations } from "../src/core/db.ts";
 import { createLogger } from "../src/core/logger.ts";
-import * as schema from "../src/core/schema.ts";
 import { actionLog, aiOff } from "../src/core/schema.ts";
 
 import { ReplyGate } from "../src/ai/gate.ts";
@@ -54,7 +46,8 @@ function command(options: CommandOptions) {
     channel: { id: where.id, parentId: where.parentId, isThread: () => where.thread },
     options: { getSubcommand: () => subcommand, getBoolean: () => all ?? null },
     client: { channels: { fetch: async () => logChannel } },
-    reply: mock(async (_options: unknown) => {}),
+    deferReply: mock(async (_options: unknown) => {}),
+    editReply: mock(async (_options: unknown) => {}),
   };
   return { interaction, logChannel };
 }
@@ -74,75 +67,125 @@ function testConfig(databaseUrl: string) {
   });
 }
 
-describe("/hiumathy without the database", () => {
-  // These paths must finish before touching the database.
-  const db = drizzle.mock({ schema });
+// Stands in for the database when a test needs no rows, or a database that fails.
+function fakeDatabase(transaction: () => Promise<void>): Database {
+  return { transaction } as unknown as Database;
+}
 
-  async function registerWithLogs() {
+function capturingLogger() {
+  const errors: string[] = [];
+  const logged = Promise.withResolvers<void>();
+  const errorLogger = createLogger("ai", (level, line) => {
+    if (level !== "error") return;
+    errors.push(line);
+    logged.resolve();
+  });
+  return { errors, logged: logged.promise, errorLogger };
+}
+
+async function runWith(
+  interaction: ReturnType<typeof command>["interaction"],
+  db: Database,
+  commandLogger = logger,
+) {
+  await handleHiumathyCommand(
+    interaction as unknown as ChatInputCommandInteraction,
+    OFFICER_ROLE,
+    db,
+    commandLogger,
+    LOG_CHANNEL,
+  );
+}
+
+describe("/hiumathy without the database", () => {
+  test("leaves other commands to other handlers", async () => {
+    const { interaction } = command({ subcommand: "off", commandName: "register" });
+    await runWith(
+      interaction,
+      fakeDatabase(async () => {
+        throw new Error("must not touch the database");
+      }),
+    );
+    expect(interaction.deferReply).not.toHaveBeenCalled();
+    expect(interaction.editReply).not.toHaveBeenCalled();
+  });
+
+  test("defers the reply before saving, so a slow database can't expire it", async () => {
+    const { interaction } = command({ subcommand: "off" });
+    const steps: string[] = [];
+    interaction.deferReply.mockImplementation(async () => {
+      steps.push("defer");
+    });
+
+    await runWith(
+      interaction,
+      fakeDatabase(async () => {
+        steps.push("save");
+      }),
+    );
+
+    expect(steps).toEqual(["defer", "save"]);
+    expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+  });
+
+  test("a failed save says nothing changed, logs only the error type and posts nothing", async () => {
+    const { interaction, logChannel } = command({ subcommand: "off" });
+    const { errors, errorLogger } = capturingLogger();
+
+    await runWith(
+      interaction,
+      fakeDatabase(async () => {
+        throw new TypeError("connection to 10.0.0.5 refused");
+      }),
+      errorLogger,
+    );
+
+    expect(interaction.editReply).toHaveBeenCalledWith({
+      content: "Couldn't save that change, so nothing was changed. Try again.",
+    });
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("TypeError");
+    expect(errors[0]).not.toContain("10.0.0.5");
+    expect(logChannel.send).not.toHaveBeenCalled();
+  });
+
+  test("a failed reply edit still posts to the action log", async () => {
+    const { interaction, logChannel } = command({ subcommand: "off" });
+    interaction.editReply.mockImplementation(async () => {
+      throw new Error("Unknown interaction");
+    });
+    const { errors, errorLogger } = capturingLogger();
+
+    await runWith(
+      interaction,
+      fakeDatabase(async () => {}),
+      errorLogger,
+    );
+
+    expect(logChannel.send).toHaveBeenCalledWith({
+      content: `<@${OFFICER}> turned Hiumathy off in <#${GENERAL}>.`,
+      allowedMentions: { parse: [] },
+    });
+    expect(errors).toHaveLength(1);
+  });
+
+  test("the registered module logs an error when handling the command fails", async () => {
     const client = new EventEmitter();
-    const errors: string[] = [];
+    const { errors, logged, errorLogger } = capturingLogger();
     await aiModule.register({
       client: client as unknown as Client,
       config: testConfig("postgres://postgres:postgres@localhost:5432/hiumathy"),
-      db,
-      logger: createLogger("ai", (level, line) => {
-        if (level === "error") errors.push(line);
-      }),
+      db: fakeDatabase(async () => {}),
+      logger: errorLogger,
     });
-    return { client, errors };
-  }
-
-  test("leaves other commands to other handlers", async () => {
-    const { interaction } = command({ subcommand: "off", commandName: "register" });
-    const handled = await handleHiumathyCommand(
-      interaction as unknown as ChatInputCommandInteraction,
-      OFFICER_ROLE,
-      db,
-      logger,
-      LOG_CHANNEL,
-    );
-    expect(handled).toBe(false);
-    expect(interaction.reply).not.toHaveBeenCalled();
-  });
-
-  test("registers /hiumathy for the bot's server when the bot is ready", async () => {
-    const { client, errors } = await registerWithLogs();
-    const create = mock(async (_command: { name: string }, _guildId: string) => ({}));
-
-    client.emit(Events.ClientReady, {
-      guilds: { cache: new Collection([["100000000000000009", { id: "100000000000000009" }]]) },
-      application: { commands: { create } },
-    });
-
-    await Promise.resolve();
-    expect(create).toHaveBeenCalledTimes(1);
-    expect(create.mock.calls[0]?.[0].name).toBe("hiumathy");
-    expect(create.mock.calls[0]?.[1]).toBe("100000000000000009");
-    expect(errors).toEqual([]);
-  });
-
-  test("logs an error when the bot is in no server", async () => {
-    const { client, errors } = await registerWithLogs();
-
-    client.emit(Events.ClientReady, { guilds: { cache: new Collection() } });
-
-    expect(errors).toHaveLength(1);
-    expect(errors[0]).toContain("Failed to register AI commands: bot is not in a guild");
-  });
-
-  test("logs an error when handling the command fails", async () => {
-    const { client, errors } = await registerWithLogs();
-    const { interaction } = command({ subcommand: "off", roles: [MEMBER_ROLE] });
-    const failed = Promise.withResolvers<void>();
-    interaction.reply.mockImplementation(async () => {
-      failed.resolve();
+    const { interaction } = command({ subcommand: "off" });
+    interaction.deferReply.mockImplementation(async () => {
       throw new Error("Discord is down");
     });
 
     client.emit(Events.InteractionCreate, { ...interaction, isChatInputCommand: () => true });
 
-    await failed.promise;
-    await Bun.sleep(0);
+    await logged;
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain("Failed to handle /hiumathy");
   });
@@ -162,15 +205,11 @@ describe.skipIf(!hasTestDatabase)("/hiumathy on and off (real Postgres)", () => 
 
   async function run(options: CommandOptions) {
     const { interaction, logChannel } = command(options);
-    const handled = await handleHiumathyCommand(
-      interaction as unknown as ChatInputCommandInteraction,
-      OFFICER_ROLE,
-      testDb.db,
-      logger,
-      LOG_CHANNEL,
-    );
-    expect(handled).toBe(true);
-    return { reply: interaction.reply.mock.calls.at(-1)?.[0], logChannel };
+    const { errors, errorLogger } = capturingLogger();
+    await runWith(interaction, testDb.db, errorLogger);
+    expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    expect(errors).toEqual([]);
+    return { reply: interaction.editReply.mock.calls.at(-1)?.[0], logChannel };
   }
 
   async function reset() {
@@ -193,7 +232,6 @@ describe.skipIf(!hasTestDatabase)("/hiumathy on and off (real Postgres)", () => 
         });
         expect(reply).toEqual({
           content: "Only officers can turn Hiumathy on or off.",
-          flags: MessageFlags.Ephemeral,
         });
         expect(logChannel.send).not.toHaveBeenCalled();
       }
@@ -210,7 +248,6 @@ describe.skipIf(!hasTestDatabase)("/hiumathy on and off (real Postgres)", () => 
     const off = await run({ subcommand: "off" });
     expect(off.reply).toEqual({
       content: `Hiumathy is now off in <#${GENERAL}>.`,
-      flags: MessageFlags.Ephemeral,
     });
     expect(await isOn(GENERAL)).toBe(false);
     expect(await isOn(RANDOM)).toBe(true);
@@ -222,7 +259,6 @@ describe.skipIf(!hasTestDatabase)("/hiumathy on and off (real Postgres)", () => 
     const on = await run({ subcommand: "on" });
     expect(on.reply).toEqual({
       content: `Hiumathy is now on in <#${GENERAL}>.`,
-      flags: MessageFlags.Ephemeral,
     });
     expect(await isOn(GENERAL)).toBe(true);
 
@@ -253,7 +289,6 @@ describe.skipIf(!hasTestDatabase)("/hiumathy on and off (real Postgres)", () => 
 
     expect(reply).toEqual({
       content: `Hiumathy is now off in <#${GENERAL}>.`,
-      flags: MessageFlags.Ephemeral,
     });
     expect(await isOn(GENERAL)).toBe(false);
   });
@@ -265,7 +300,6 @@ describe.skipIf(!hasTestDatabase)("/hiumathy on and off (real Postgres)", () => 
     const offAll = await run({ subcommand: "off", all: true });
     expect(offAll.reply).toEqual({
       content: "Hiumathy is now off everywhere.",
-      flags: MessageFlags.Ephemeral,
     });
     expect(await isOn(GENERAL)).toBe(false);
     expect(await isOn(RANDOM)).toBe(false);
@@ -275,14 +309,12 @@ describe.skipIf(!hasTestDatabase)("/hiumathy on and off (real Postgres)", () => 
       content:
         `Hiumathy is now on in <#${GENERAL}>, but it is still off everywhere. ` +
         "Use `/hiumathy on all: True` to turn it back on.",
-      flags: MessageFlags.Ephemeral,
     });
     expect(await isOn(GENERAL)).toBe(false);
 
     const onAll = await run({ subcommand: "on", all: true });
     expect(onAll.reply).toEqual({
       content: "Hiumathy is back on everywhere, except channels turned off one by one.",
-      flags: MessageFlags.Ephemeral,
     });
     expect(await isOn(GENERAL)).toBe(true);
     expect(await isOn(RANDOM)).toBe(false);
@@ -331,14 +363,13 @@ describe.skipIf(!hasTestDatabase)("/hiumathy on and off (real Postgres)", () => 
 
     const { interaction } = command({ subcommand: "off" });
     const replied = Promise.withResolvers<unknown>();
-    interaction.reply.mockImplementation(async (options: unknown) => {
+    interaction.editReply.mockImplementation(async (options: unknown) => {
       replied.resolve(options);
     });
     client.emit("interactionCreate", { ...interaction, isChatInputCommand: () => true });
 
     expect(await replied.promise).toEqual({
       content: `Hiumathy is now off in <#${GENERAL}>.`,
-      flags: MessageFlags.Ephemeral,
     });
     expect(await isOn(GENERAL)).toBe(false);
   });

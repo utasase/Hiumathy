@@ -17,7 +17,7 @@ import { and, desc, eq } from "drizzle-orm";
 import { ANNOUNCEMENT_APPROVE_ACTION, postAction, recordAction } from "../core/action_logger.ts";
 import type { Database } from "../core/db.ts";
 import type { Logger } from "../core/logger.ts";
-import { isCredited, isOfficer } from "../core/permissions.ts";
+import { isCredited, isOfficer, memberRoleIds } from "../core/permissions.ts";
 import { actionLog, draftedAnnouncements } from "../core/schema.ts";
 
 import { SUBMIT_DRAFT_COMMAND_NAME } from "./command.ts";
@@ -79,15 +79,6 @@ function isDiscordId(value: string | undefined): value is string {
   return value !== undefined && DISCORD_ID_PATTERN.test(value);
 }
 
-function getActorRoleIds({
-  member,
-}: OfficerInteraction | MessageContextMenuCommandInteraction): string[] {
-  if (!member) return [];
-
-  const { roles } = member;
-  return Array.isArray(roles) ? roles : [...roles.cache.keys()];
-}
-
 function parseIds<N extends keyof IdTuples>(
   customId: string,
   prefix: string,
@@ -121,7 +112,7 @@ async function authorizeOfficer<N extends keyof IdTuples>(
     return undefined;
   }
 
-  if (!isOfficer(getActorRoleIds(interaction), officerRoleId)) {
+  if (!isOfficer(memberRoleIds(interaction.member), officerRoleId)) {
     await replyEphemeral(interaction, { content: MESSAGES.notOfficer });
     return undefined;
   }
@@ -601,7 +592,7 @@ export async function handleSubmitDraftCommand(
 ): Promise<boolean> {
   if (interaction.commandName !== SUBMIT_DRAFT_COMMAND_NAME) return false;
 
-  if (!interaction.guildId || !isOfficer(getActorRoleIds(interaction), officerRoleId)) {
+  if (!interaction.guildId || !isOfficer(memberRoleIds(interaction.member), officerRoleId)) {
     await replyEphemeral(interaction, { content: MESSAGES.notOfficer });
     return true;
   }

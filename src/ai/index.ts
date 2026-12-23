@@ -1,8 +1,9 @@
 import { Events } from "discord.js";
 
+import { registerGuildCommand } from "../core/commands.ts";
 import type { BotModule } from "../core/module.ts";
 
-import { registerAiCommands } from "./command.ts";
+import { hiumathyCommand } from "./command.ts";
 import { handleHiumathyCommand } from "./switch.ts";
 
 export const aiModule: BotModule = {
@@ -23,18 +24,7 @@ export const aiModule: BotModule = {
       });
     });
 
-    client.once(Events.ClientReady, (readyClient) => {
-      const guildId = readyClient.guilds.cache.first()?.id;
-      if (!guildId) {
-        logger.error("Failed to register AI commands: bot is not in a guild");
-        return;
-      }
-      registerAiCommands(readyClient, guildId).catch((error: unknown) => {
-        logger.error("Failed to register AI commands", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
-    });
+    registerGuildCommand(client, logger, hiumathyCommand);
 
     logger.info("AI module registered");
   },

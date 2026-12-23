@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Collection, type GuildMember } from "discord.js";
 
 import {
   canApprovePoints,
@@ -6,6 +7,7 @@ import {
   isGroupLead,
   isHouseLeader,
   isOfficer,
+  memberRoleIds,
 } from "../src/core/permissions.ts";
 
 const OFFICER_ROLE = "100000000000000001";
@@ -74,5 +76,30 @@ describe("canApprovePoints", () => {
 
   test("is false for a non-officer", () => {
     expect(canApprovePoints(officer, [MEMBER_ROLE], OFFICER_ROLE, credited)).toBe(false);
+  });
+});
+
+describe("memberRoleIds", () => {
+  test("reads role IDs from an uncached member's role list", () => {
+    expect(
+      memberRoleIds({
+        roles: [OFFICER_ROLE, MEMBER_ROLE],
+      } as unknown as GuildMember),
+    ).toEqual([OFFICER_ROLE, MEMBER_ROLE]);
+  });
+
+  test("reads role IDs from a cached member's role cache", () => {
+    const cache = new Collection([
+      [OFFICER_ROLE, {}],
+      [MEMBER_ROLE, {}],
+    ]);
+    expect(memberRoleIds({ roles: { cache } } as unknown as GuildMember)).toEqual([
+      OFFICER_ROLE,
+      MEMBER_ROLE,
+    ]);
+  });
+
+  test("is empty when there is no member", () => {
+    expect(memberRoleIds(null)).toEqual([]);
   });
 });

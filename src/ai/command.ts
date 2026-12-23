@@ -1,4 +1,4 @@
-import { type Client, InteractionContextType, SlashCommandBuilder } from "discord.js";
+import { InteractionContextType, SlashCommandBuilder } from "discord.js";
 
 export const HIUMATHY_COMMAND_NAME = "hiumathy";
 
@@ -23,7 +23,3 @@ export const hiumathyCommand = new SlashCommandBuilder()
         option.setName("all").setDescription("Turn AI replies off everywhere instead"),
       ),
   );
-
-export async function registerAiCommands(client: Client<true>, guildId: string): Promise<void> {
-  await client.application.commands.create(hiumathyCommand.toJSON(), guildId);
-}

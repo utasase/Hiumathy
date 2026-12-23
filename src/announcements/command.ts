@@ -1,6 +1,5 @@
 import {
   ApplicationCommandType,
-  type Client,
   ContextMenuCommandBuilder,
   InteractionContextType,
 } from "discord.js";
@@ -12,10 +11,3 @@ export const submitDraftCommand = new ContextMenuCommandBuilder()
   .setType(ApplicationCommandType.Message)
   .setContexts(InteractionContextType.Guild)
   .setDefaultMemberPermissions(0);
-
-export async function registerAnnouncementCommands(
-  client: Client<true>,
-  guildId: string,
-): Promise<void> {
-  await client.application.commands.create(submitDraftCommand.toJSON(), guildId);
-}
