@@ -32,7 +32,7 @@ import {
   replyEphemeral,
   showPendingPrompt,
 } from "./drafts.ts";
-import { scheduledPostKey } from "./scheduled.ts";
+import { buildScheduleRow, scheduledPostKey } from "./scheduled.ts";
 
 // #region Constants
 
@@ -185,14 +185,20 @@ export async function handleApprovalButton(
   if (existingChannelId) {
     await replyEphemeral(interaction, {
       content: `Update the existing announcement in <#${existingChannelId}>?`,
-      components: [buildConfirmationRow(draftMessageId, existingChannelId, botReplyId)],
+      components: [
+        buildConfirmationRow(draftMessageId, existingChannelId, botReplyId),
+        buildScheduleRow(draftMessageId, botReplyId),
+      ],
     });
     return;
   }
 
   await replyEphemeral(interaction, {
-    content: "Select a channel to publish this draft to.",
-    components: [buildChannelSelectRow(draftMessageId, botReplyId)],
+    content: "Select a channel to publish this draft to, or post it later in the bulletin.",
+    components: [
+      buildChannelSelectRow(draftMessageId, botReplyId),
+      buildScheduleRow(draftMessageId, botReplyId),
+    ],
   });
 }
 

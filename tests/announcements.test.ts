@@ -446,16 +446,36 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
     expect(logChannel.send).toHaveBeenCalledTimes(1);
   });
 
-  test("the Post at a set time button opens a form for the time", async () => {
+  test("Approve offers a set time, and that button opens a form for the time", async () => {
     const bot = await startAnnouncements();
     const draftId = "100000000000000010";
     const promptId = "100000000000000012";
+
+    const approved = Promise.withResolvers<{ components: { toJSON(): unknown }[] }>();
+    bot.emit(
+      "interactionCreate",
+      asButton({
+        customId: `announcement:approve:${draftId}`,
+        guildId: "100000000000000003",
+        member: { roles: [OFFICER_ROLE] },
+        message: { id: promptId, embeds: [] },
+        reply: async (options: { components: { toJSON(): unknown }[] }) =>
+          approved.resolve(options),
+      }),
+    );
+    const [, scheduleRow] = (await approved.promise).components;
+    const scheduleButton = (scheduleRow?.toJSON() as { components: { custom_id: string }[] })
+      ?.components[0];
+    expect(scheduleButton).toMatchObject({
+      custom_id: `announcement:schedule:${draftId}:${promptId}`,
+      label: "Post at a set time",
+    });
 
     const shown = Promise.withResolvers<{ toJSON(): unknown }>();
     bot.emit(
       "interactionCreate",
       asButton({
-        customId: `announcement:schedule:${draftId}:${promptId}`,
+        customId: scheduleButton?.custom_id,
         guildId: "100000000000000003",
         member: { roles: [OFFICER_ROLE] },
         showModal: async (modal: { toJSON(): unknown }) => shown.resolve(modal),
