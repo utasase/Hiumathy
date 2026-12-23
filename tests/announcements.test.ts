@@ -15,9 +15,9 @@ import {
   handleApprovalButton,
   handleConfirmAnnouncement,
   handleSubmitDraftCommand,
-  prepareAnnouncement,
 } from "../src/announcements/approval.ts";
 import { SUBMIT_DRAFT_COMMAND_NAME } from "../src/announcements/command.ts";
+import { prepareAnnouncement } from "../src/announcements/drafts.ts";
 import { announcementsModule } from "../src/announcements/index.ts";
 
 const OFFICER_ROLE = "100000000000000001";
