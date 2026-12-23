@@ -1,15 +1,16 @@
-import { Events } from "discord.js";
+import { Events, type Interaction } from "discord.js";
 
 import type { BotConfig, ModuleName } from "./config.ts";
 import type { Database, DatabaseHandle } from "./db.ts";
 import { createLogger, errorType, type Logger, type LogWriter } from "./logger.ts";
-import type { BotModule, CoreSetup, ModuleSetup } from "./module.ts";
+import type { BotModule, ButtonHandler, CoreSetup, MenuHandler, ModuleSetup } from "./module.ts";
 import type { HandlersByKind, JobHandler, SchedulerHandle } from "./scheduler.ts";
 
 export type ShutdownSignal = "SIGINT" | "SIGTERM";
 
 export interface DiscordClientLike {
   readonly user?: { readonly tag?: string } | null;
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
   once(event: string, listener: (...args: unknown[]) => void): unknown;
   login(token?: string): Promise<string>;
   destroy(): Promise<void> | void;
@@ -69,18 +70,17 @@ export async function registerEnabledModules<TClient extends DiscordClientLike>(
   }
 
   const jobHandlers = new Map<string, JobHandler>();
-  const addJobs = (setup: ModuleSetup | undefined): void => {
-    for (const [kind, handler] of Object.entries(setup?.jobs ?? {})) {
-      if (jobHandlers.has(kind)) {
-        throw new Error(`Two handlers for job kind "${kind}"`);
-      }
-      jobHandlers.set(kind, handler);
-    }
+  const buttonHandlers = new Map<string, ButtonHandler>();
+  const menuHandlers = new Map<string, MenuHandler>();
+  const addSetup = (setup: ModuleSetup | undefined): void => {
+    addHandlers(jobHandlers, "job kind", setup?.jobs);
+    addHandlers(buttonHandlers, "button", setup?.buttons, COMPONENT_PREFIX);
+    addHandlers(menuHandlers, "menu", setup?.menus, COMPONENT_PREFIX);
   };
 
   const coreLogger = createLogger("core", logWriter);
   for (const setup of core) {
-    addJobs(await setup({ client, config, db: database.db, logger: coreLogger }));
+    addSetup(await setup({ client, config, db: database.db, logger: coreLogger }));
   }
 
   const loadedModules: ModuleName[] = [];
@@ -95,12 +95,67 @@ export async function registerEnabledModules<TClient extends DiscordClientLike>(
       db: database.db,
       logger: createLogger(name, logWriter),
     });
-    addJobs(setup);
+    addSetup(setup);
     loadedModules.push(name);
     logger.info("Loaded module", { module: name });
   }
 
+  const interactionLogger = createLogger("interactions", logWriter);
+  client.on(Events.InteractionCreate, (interaction) => {
+    routeComponent(interaction as Interaction, buttonHandlers, menuHandlers, interactionLogger);
+  });
+
   return { loadedModules, jobHandlers };
+}
+
+// A customId's routing prefix: its first two parts, each followed by a colon.
+const COMPONENT_PREFIX = /^[^:]+:[^:]+:$/;
+
+function addHandlers<THandler>(
+  handlers: Map<string, THandler>,
+  label: string,
+  added: Readonly<Record<string, THandler>> = {},
+  keyPattern?: RegExp,
+): void {
+  for (const [key, handler] of Object.entries(added)) {
+    if (keyPattern && !keyPattern.test(key)) {
+      throw new Error(`Prefix "${key}" for a ${label} must look like "feature:action:"`);
+    }
+    if (handlers.has(key)) {
+      throw new Error(`Two handlers for ${label} "${key}"`);
+    }
+    handlers.set(key, handler);
+  }
+}
+
+function routeComponent(
+  interaction: Interaction,
+  buttons: ReadonlyMap<string, ButtonHandler>,
+  menus: ReadonlyMap<string, MenuHandler>,
+  logger: Logger,
+): void {
+  if (!interaction.isButton() && !interaction.isAnySelectMenu()) {
+    return;
+  }
+  const prefix = `${interaction.customId.split(":", 2).join(":")}:`;
+  const button = interaction.isButton() ? buttons.get(prefix) : undefined;
+  const menu = interaction.isAnySelectMenu() ? menus.get(prefix) : undefined;
+  if (!button && !menu) {
+    // E.g. an old button from a module that has since been disabled.
+    logger.warn("No handler for button or menu", { prefix });
+    return;
+  }
+  // Async, so a handler that throws synchronously is caught and logged too.
+  const handle = async (): Promise<unknown> => {
+    if (interaction.isButton()) {
+      return button?.(interaction);
+    }
+    return menu?.(interaction);
+  };
+  // Only the error's type: a handler's error can hold what a member typed.
+  handle().catch((err: unknown) => {
+    logger.error("Button or menu handler failed", { prefix, error: errorType(err) });
+  });
 }
 
 export async function startBot<TClient extends DiscordClientLike>(
