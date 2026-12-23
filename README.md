@@ -45,8 +45,9 @@ These are the limits for member data the bot stores:
 - **Published announcement drafts**: 1 year after they were last published.
 - **Unpublished announcement drafts** (never published, or edited after publishing and not approved again): 1 month after they were created or last approved, whichever is later.
 - **Paid-member list** (names, with emails and MavIDs stored only as keyed hashes): the current school year plus 1 past year, for the renewal grace period.
+- **One-time `/register` codes** (stored only as keyed hashes): a code expires 10 minutes after it is sent. It is deleted when it is used, replaced by a new code, locked by the 5th wrong try, or found expired when entered or when the member asks for another; the daily cleanup deletes any expired code left.
 
-Every day at 4:00 AM (Chicago time) the bot deletes action log entries, announcement drafts, paid-member lists and lapsed registry links past these limits, records the run in the action log, and posts how many it deleted to the officers' action-log channel. It does not delete messages in that Discord channel. The other limits start applying when the features that store that data are added.
+Every day at 4:00 AM (Chicago time) the bot deletes action log entries, announcement drafts, paid-member lists, expired codes and lapsed registry links past these limits, records the run in the action log, and posts how many it deleted to the officers' action-log channel. It does not delete messages in that Discord channel. The other limits start applying when the features that store that data are added.
 
 ## Layout
 

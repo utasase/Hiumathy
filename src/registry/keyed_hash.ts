@@ -1,5 +1,5 @@
-// HMAC-SHA-256 with the MEMBER_HASH_KEY, hex-encoded: how emails and MavIDs are stored. Callers
-// prefix the value with its kind so two kinds never hash alike.
+// HMAC-SHA-256 with the MEMBER_HASH_KEY, hex-encoded: how emails, MavIDs and one-time codes are
+// stored. Callers prefix the value with its kind so two kinds never hash alike.
 
 // Import once and reuse the key when hashing many values, e.g. a whole sheet.
 export function importHashKey(hashKey: string): Promise<CryptoKey> {

@@ -13,6 +13,7 @@ import {
   paidMembers,
   registryLinks,
   scheduledJobs,
+  verificationCodes,
 } from "../src/core/schema.ts";
 
 import { createTestDatabase, hasTestDatabase, type TestDatabase } from "./helpers/test-database.ts";
@@ -140,6 +141,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
     await database.db.delete(draftedAnnouncements);
     await database.db.delete(scheduledJobs);
     await database.db.delete(paidMembers);
+    await database.db.delete(verificationCodes);
     await database.db.delete(registryLinks);
   });
 
@@ -174,6 +176,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
       actionLogEntries: 2,
       unpublishedDrafts: 0,
       paidMemberRows: 0,
+      expiredCodes: 0,
       registryLinks: 0,
     });
     expect(await remainingActionTargets()).toEqual(["364-days", "yesterday"]);
@@ -194,6 +197,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
       actionLogEntries: 1,
       unpublishedDrafts: 0,
       paidMemberRows: 0,
+      expiredCodes: 0,
       registryLinks: 0,
     });
     expect(await remainingActionTargets()).toEqual(["feb-28-after-cutoff"]);
@@ -217,6 +221,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
       actionLogEntries: 0,
       unpublishedDrafts: 2,
       paidMemberRows: 0,
+      expiredCodes: 0,
       registryLinks: 0,
     });
     expect(await remainingDrafts()).toEqual([
@@ -284,6 +289,30 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
     expect(await remainingPaidMemberYears()).toEqual([]);
   });
 
+  test("deletes one-time codes once expired and keeps the rest", async () => {
+    for (const [discordUserId, expiresAt] of [
+      ["200000000000000011", new Date(NOW.getTime() - 1)],
+      ["200000000000000012", NOW],
+      ["200000000000000013", new Date(NOW.getTime() + 1)],
+    ] as const) {
+      await database.db.insert(verificationCodes).values({
+        discordUserId,
+        emailHash: "fake-email-hash",
+        codeHash: "fake-code-hash",
+        eligible: true,
+        expiresAt,
+      });
+    }
+
+    const deleted = await deleteExpiredData(database.db, NOW, BOT_ID);
+
+    expect(deleted.expiredCodes).toBe(2);
+    const rows = await database.db
+      .select({ discordUserId: verificationCodes.discordUserId })
+      .from(verificationCodes);
+    expect(rows).toEqual([{ discordUserId: "200000000000000013" }]);
+  });
+
   test("deletes registry links once no paid-member row has their email", async () => {
     await addPaidMember("2025-26");
     await database.db.insert(registryLinks).values([
@@ -316,7 +345,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
           "Data cleanup: deleted 1 published announcement draft older than 1 year, " +
           "1 action log entry older than 1 year, " +
           "0 unpublished announcement drafts older than 1 month, " +
-          "0 paid-member rows from before last school year, " +
+          "0 paid-member rows from before last school year, 0 expired one-time codes, " +
           "and 0 registry links with no paid-member row left.",
         allowedMentions: { parse: [] },
       },
@@ -363,7 +392,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
           "Data cleanup: deleted 0 published announcement drafts older than 1 year, " +
           "0 action log entries older than 1 year, " +
           "0 unpublished announcement drafts older than 1 month, " +
-          "0 paid-member rows from before last school year, " +
+          "0 paid-member rows from before last school year, 0 expired one-time codes, " +
           "and 0 registry links with no paid-member row left.",
         allowedMentions: { parse: [] },
       },
