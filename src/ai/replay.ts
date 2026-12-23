@@ -1,25 +1,31 @@
 // Local persona tuning (#11): replays past conversations from an export folder through the
 // model and prints the answers. It never connects to Discord and never writes files.
 //
-//   bun run src/ai/replay.ts <export folder>
+//   bun run src/ai/replay.ts <export folder> --channels <name or id>[,...]
 
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 
+import { loadLlmConfig } from "../core/config.ts";
 import { createLogger } from "../core/logger.ts";
 
 import {
-  buildConversationContext,
+  buildModelRequest,
+  type ChatAttachment,
   type ChatMessage,
-  collectReplyChain,
   type DisplayNames,
+  type MessageFetcher,
   RECENT_MESSAGE_LIMIT,
   sanitizeChatText,
 } from "./context.ts";
 import { buildSaseKnowledge, loadSaseFacts } from "./knowledge.ts";
 import { createModelClient, type ModelClient, type ModelResult } from "./model-client.ts";
+import { loadPersona } from "./persona.ts";
 
 export const MOMENT_COUNT = 20;
+
+const CHAT_MESSAGE_TYPES = new Set(["Default", "Reply"]);
+const IMAGE_FILE = /\.(png|jpe?g|gif|webp)$/i;
 
 export interface ExportChannel {
   readonly id: string;
@@ -34,8 +40,8 @@ export interface Moment {
   readonly question: ChatMessage;
   // The last messages before the question in its channel, oldest first, as the bot fetches them.
   readonly recent: readonly ChatMessage[];
-  // Every message before the question in its channel: where reply chains are looked up.
-  readonly earlier: readonly ChatMessage[];
+  // Looks up any message in the question's channel, standing in for fetching from Discord.
+  readonly fetchMessage: MessageFetcher;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -46,44 +52,72 @@ function isString(value: unknown): value is string {
   return typeof value === "string";
 }
 
+// Names only the file: its contents are member messages.
 class ExportFormatError extends Error {
-  constructor() {
-    super("Not a DiscordChatExporter channel export");
+  constructor(fileName: string) {
+    super(`${fileName}: not a DiscordChatExporter channel export`);
     this.name = "ExportFormatError";
   }
 }
 
 // The only place that knows the export format (DiscordChatExporter JSON, one file per channel).
-export function parseExportChannel(body: unknown): ExportChannel {
-  if (!isRecord(body) || !isRecord(body.channel) || !Array.isArray(body.messages)) {
-    throw new ExportFormatError();
-  }
+export function parseExportChannel(body: unknown, fileName: string): ExportChannel {
+  const fail = (): never => {
+    throw new ExportFormatError(fileName);
+  };
+  if (!isRecord(body) || !isRecord(body.channel) || !Array.isArray(body.messages)) return fail();
+  const rawMessages: unknown[] = body.messages;
   const { id: channelId, name } = body.channel;
-  if (!isString(channelId) || !isString(name)) throw new ExportFormatError();
+  if (!isString(channelId) || !isString(name)) return fail();
 
   const authorNames = new Map<string, string>();
-  const messages = body.messages.map((raw: unknown): ChatMessage => {
-    if (!isRecord(raw) || !isRecord(raw.author)) throw new ExportFormatError();
-    const { id, content, timestamp, author, reference } = raw;
+  const messages: ChatMessage[] = [];
+  for (const raw of rawMessages) {
+    if (!isRecord(raw) || !isRecord(raw.author)) return fail();
+    const { id, type, content, timestamp, author, reference, attachments } = raw;
+    if (!isString(type)) return fail();
+    // Joins, pins and other system messages are not chat.
+    if (!CHAT_MESSAGE_TYPES.has(type)) continue;
     const authorName = isString(author.nickname) ? author.nickname : author.name;
-    if (!isString(id) || !isString(content) || !isString(timestamp)) throw new ExportFormatError();
-    if (!isString(author.id) || !isString(authorName)) throw new ExportFormatError();
+    if (!isString(id) || !isString(content) || !isString(timestamp)) return fail();
+    if (!isString(author.id) || !isString(authorName)) return fail();
     const createdAt = Date.parse(timestamp);
-    if (Number.isNaN(createdAt)) throw new ExportFormatError();
+    if (Number.isNaN(createdAt)) return fail();
+    const files = Array.isArray(attachments) ? attachments : [];
+    const parsedAttachments = files.map((file: unknown): ChatAttachment => {
+      if (!isRecord(file) || !isString(file.fileName)) return fail();
+      return { name: file.fileName, kind: IMAGE_FILE.test(file.fileName) ? "image" : "file" };
+    });
     authorNames.set(author.id, authorName);
     const replyToId =
       isRecord(reference) && isString(reference.messageId) ? reference.messageId : null;
-    return { id, channelId, createdAt, authorName, text: content, attachments: [], replyToId };
-  });
+    messages.push({
+      id,
+      channelId,
+      createdAt,
+      authorName,
+      text: content,
+      attachments: parsedAttachments,
+      replyToId,
+    });
+  }
   messages.sort((a, b) => a.createdAt - b.createdAt);
   return { id: channelId, name, messages, authorNames };
 }
 
+async function readExportFile(folder: string, fileName: string): Promise<ExportChannel> {
+  let body: unknown;
+  try {
+    body = await Bun.file(join(folder, fileName)).json();
+  } catch {
+    throw new ExportFormatError(fileName);
+  }
+  return parseExportChannel(body, fileName);
+}
+
 export async function readExportFolder(folder: string): Promise<ExportChannel[]> {
   const files = (await readdir(folder)).filter((file) => file.endsWith(".json")).sort();
-  return Promise.all(
-    files.map(async (file) => parseExportChannel(await Bun.file(join(folder, file)).json())),
-  );
+  return Promise.all(files.map((file) => readExportFile(folder, file)));
 }
 
 export function displayNames(channels: readonly ExportChannel[]): DisplayNames {
@@ -102,28 +136,49 @@ function evenlySpaced<T>(items: readonly T[], count: number): T[] {
   });
 }
 
+interface Candidate {
+  readonly channel: ExportChannel;
+  readonly index: number;
+}
+
 /**
  * Picks moments spread across the export. Questions (text with a "?") come first; other
  * messages only fill up to `limit`. A channel's first message has no context, so it is skipped.
  */
 export function pickMoments(channels: readonly ExportChannel[], limit = MOMENT_COUNT): Moment[] {
-  const candidates = channels.flatMap((channel) =>
-    channel.messages
-      .map((question, index) => ({
+  const questions: Candidate[] = [];
+  const others: Candidate[] = [];
+  for (const channel of channels) {
+    channel.messages.forEach((message, index) => {
+      if (index === 0 || message.text.trim() === "") return;
+      (message.text.includes("?") ? questions : others).push({ channel, index });
+    });
+  }
+  const pickedQuestions = evenlySpaced(questions, limit);
+  const picked = [...pickedQuestions, ...evenlySpaced(others, limit - pickedQuestions.length)];
+
+  // Built only for the picked moments: one lookup per channel, shared by its moments.
+  const fetchers = new Map<ExportChannel, MessageFetcher>();
+  const fetcherFor = (channel: ExportChannel): MessageFetcher => {
+    let fetcher = fetchers.get(channel);
+    if (fetcher === undefined) {
+      const byId = new Map(channel.messages.map((message) => [message.id, message]));
+      fetcher = async (id) => byId.get(id) ?? null;
+      fetchers.set(channel, fetcher);
+    }
+    return fetcher;
+  };
+  return picked
+    .map(({ channel, index }): Moment => {
+      const question = channel.messages[index] as ChatMessage;
+      return {
         channelName: channel.name,
         question,
         recent: channel.messages.slice(Math.max(0, index - RECENT_MESSAGE_LIMIT), index),
-        earlier: channel.messages.slice(0, index),
-      }))
-      .filter((moment) => moment.recent.length > 0 && moment.question.text.trim() !== ""),
-  );
-  const isQuestion = (moment: Moment): boolean => moment.question.text.includes("?");
-  const questions = evenlySpaced(candidates.filter(isQuestion), limit);
-  const others = evenlySpaced(
-    candidates.filter((moment) => !isQuestion(moment)),
-    limit - questions.length,
-  );
-  return [...questions, ...others].sort((a, b) => a.question.createdAt - b.question.createdAt);
+        fetchMessage: fetcherFor(channel),
+      };
+    })
+    .sort((a, b) => a.question.createdAt - b.question.createdAt);
 }
 
 export interface ReplayOptions {
@@ -135,80 +190,110 @@ export interface ReplayOptions {
   readonly now?: () => number;
 }
 
-function describeAnswer(result: ModelResult): string {
-  switch (result.kind) {
-    case "reply":
-      return `Answer: ${result.text}`;
-    case "offline":
-      return `Answer (offline): ${result.text}`;
-    case "paused":
-      return "Answer (paused): the model is backing off after failures";
-  }
+function describeAnswer(result: Exclude<ModelResult, { kind: "paused" }>): string {
+  return result.kind === "reply" ? `Answer: ${result.text}` : `Answer (offline): ${result.text}`;
 }
 
 export async function replay(options: ReplayOptions): Promise<void> {
   const { moments, names, system, model, write } = options;
   const now = options.now ?? (() => performance.now());
-  for (const [index, { channelName, question, recent, earlier }] of moments.entries()) {
-    const byId = new Map(earlier.map((message) => [message.id, message]));
-    const askedAbout = question.replyToId === null ? undefined : byId.get(question.replyToId);
-    const replyChain =
-      askedAbout === undefined
-        ? []
-        : await collectReplyChain(askedAbout, recent, async (id) => byId.get(id) ?? null);
-    const context = buildConversationContext({ question, replyChain, recent, names });
-    const questionText = sanitizeChatText(question.text);
-
+  for (const [index, { channelName, question, recent, fetchMessage }] of moments.entries()) {
+    const request = await buildModelRequest({ question, recent, fetchMessage, names, system });
     write(
-      `[${index + 1}/${moments.length}] #${channelName} ${question.authorName}: ${questionText}`,
+      `[${index + 1}/${moments.length}] #${channelName} ${question.authorName}: ${sanitizeChatText(question.text)}`,
     );
     const startedAt = now();
-    const result = await model.ask({
-      channelId: question.channelId,
-      system,
-      context,
-      asker: question.authorName,
-      question: questionText,
-    });
+    const result = await model.ask(request);
+    if (result.kind === "paused") {
+      write(
+        "Stopped: the model is backing off after repeated failures. Try again in a few minutes.",
+      );
+      return;
+    }
     write(describeAnswer(result));
     write(`Time: ${Math.round(now() - startedAt)} ms`);
     write("");
   }
 }
 
-function readRequiredEnv(name: string): string {
-  const value = process.env[name]?.trim();
-  if (value === undefined || value === "") {
-    throw new Error(`${name} is required`);
-  }
-  return value;
+export interface ReplayDependencies {
+  readonly write: (line: string) => void;
+  readonly createModel: () => ModelClient;
+  readonly loadSystemPrompt: () => Promise<string>;
 }
 
-async function main(folder: string | undefined): Promise<void> {
+function parseArgs(args: readonly string[]): { folder?: string; channels?: string[] } {
+  const flag = args.indexOf("--channels");
+  const channels =
+    flag === -1
+      ? undefined
+      : (args[flag + 1] ?? "")
+          .split(",")
+          .map((name) => name.trim().replace(/^#/, ""))
+          .filter((name) => name !== "");
+  const folder = args.find((_, index) => flag === -1 || (index !== flag && index !== flag + 1));
+  return { folder, channels };
+}
+
+/**
+ * The private-channel rule (AGENTS.md) cannot be checked from an export, so the person running
+ * the replay names the public channels to send; nothing is sent until they do.
+ */
+export async function runReplay(
+  args: readonly string[],
+  deps: ReplayDependencies,
+): Promise<number> {
+  const { write } = deps;
+  const { folder, channels: wanted } = parseArgs(args);
   if (folder === undefined) {
-    console.error("Usage: bun run src/ai/replay.ts <export folder>");
-    process.exit(1);
+    write("Usage: bun run src/ai/replay.ts <export folder> --channels <name or id>[,...]");
+    return 1;
   }
-  const apiKey = process.env.LLM_API_KEY?.trim() || undefined;
-  const model = createModelClient({
-    llm: {
-      baseUrl: readRequiredEnv("LLM_BASE_URL"),
-      model: readRequiredEnv("LLM_MODEL"),
-      ...(apiKey !== undefined ? { apiKey } : {}),
-    },
-    logger: createLogger("replay"),
-  });
   const channels = await readExportFolder(folder);
+  if (wanted === undefined || wanted.length === 0) {
+    const found = channels.map((channel) => `#${channel.name} (${channel.id})`).join(", ");
+    write(`Channels in this export: ${found}`);
+    write(
+      "Name the public channels to send with --channels <name or id>[,...]. Never send private or staff channels.",
+    );
+    return 1;
+  }
+  const selected: ExportChannel[] = [];
+  for (const name of wanted) {
+    const channel = channels.find((candidate) => candidate.name === name || candidate.id === name);
+    if (channel === undefined) {
+      write(`No channel named ${name} in this export.`);
+      return 1;
+    }
+    if (!selected.includes(channel)) selected.push(channel);
+  }
+
+  const model = deps.createModel();
+  const system = await deps.loadSystemPrompt();
+  write(`Sending these channels to the model: ${selected.map((c) => `#${c.name}`).join(", ")}`);
+  write("");
   await replay({
-    moments: pickMoments(channels),
+    moments: pickMoments(selected),
     names: displayNames(channels),
-    // The bot's system prompt before any announcements are read; no posts are fetched here.
-    system: buildSaseKnowledge(await loadSaseFacts(), []).block,
+    system,
     model,
-    write: (line) => console.log(line),
+    write,
   });
+  return 0;
+}
+
+// The bot's system prompt before any announcements are read; no posts are fetched here.
+async function loadSystemPrompt(): Promise<string> {
+  const knowledge = buildSaseKnowledge(await loadSaseFacts(), []);
+  return [await loadPersona(), knowledge.block].join("\n\n");
 }
 
 if (import.meta.main) {
-  await main(process.argv[2]);
+  const exitCode = await runReplay(process.argv.slice(2), {
+    write: (line) => console.log(line),
+    createModel: () =>
+      createModelClient({ llm: loadLlmConfig(process.env), logger: createLogger("replay") }),
+    loadSystemPrompt,
+  });
+  process.exit(exitCode);
 }

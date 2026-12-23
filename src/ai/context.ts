@@ -1,3 +1,5 @@
+import type { ModelRequest } from "./model-client.ts";
+
 export type ChatAttachment = {
   name: string;
   kind: "image" | "file";
@@ -103,6 +105,38 @@ export function buildConversationContext(input: ConversationInput): string {
     context = render();
   }
   return context;
+}
+
+export type MessageFetcher = (id: string) => Promise<ChatMessage | null>;
+
+export interface ModelRequestInput {
+  readonly question: ChatMessage;
+  // The latest messages before the question in its channel, as fetched for it.
+  readonly recent: readonly ChatMessage[];
+  readonly fetchMessage: MessageFetcher;
+  readonly names: DisplayNames;
+  // Persona and SASE knowledge.
+  readonly system: string;
+}
+
+/** Everything the model is sent for one question: shared by the bot (#2) and the replay (#11). */
+export async function buildModelRequest(input: ModelRequestInput): Promise<ModelRequest> {
+  const { question, recent, fetchMessage, names, system } = input;
+  const { replyToId } = question;
+  const askedAbout =
+    replyToId === null
+      ? null
+      : (recent.find((message) => message.id === replyToId) ??
+        (await fetchMessage(replyToId).catch(() => null)));
+  const replyChain =
+    askedAbout === null ? [] : await collectReplyChain(askedAbout, recent, fetchMessage);
+  return {
+    channelId: question.channelId,
+    system,
+    context: buildConversationContext({ question, replyChain, recent, names }),
+    asker: question.authorName,
+    question: sanitizeChatText(readableText(question.text, names)),
+  };
 }
 
 // Private-channel messages must never reach the model, so the chain stops at the first

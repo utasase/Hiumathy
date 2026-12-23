@@ -240,6 +240,24 @@ function parsePaidMembers(
   };
 }
 
+function parseLlm(env: Record<string, string | undefined>, issues: string[]): BotConfig["llm"] {
+  const baseUrl = readRequired(env, "LLM_BASE_URL", issues);
+  validateUrl(baseUrl, "LLM_BASE_URL", ["http:", "https:"], issues);
+  const model = readRequired(env, "LLM_MODEL", issues);
+  const apiKey = env.LLM_API_KEY?.trim() || undefined;
+  return { baseUrl, model, ...(apiKey !== undefined ? { apiKey } : {}) };
+}
+
+// For local tools such as the replay script (#11), which need the model but not the bot.
+export function loadLlmConfig(env: Record<string, string | undefined>): BotConfig["llm"] {
+  const issues: string[] = [];
+  const llm = parseLlm(env, issues);
+  if (issues.length > 0) {
+    throw new ConfigError(issues);
+  }
+  return llm;
+}
+
 export function loadConfig(env: Record<string, string | undefined> = process.env): BotConfig {
   const issues: string[] = [];
 
@@ -247,11 +265,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const databaseUrl = readRequired(env, "DATABASE_URL", issues);
   validateUrl(databaseUrl, "DATABASE_URL", ["postgres:", "postgresql:"], issues);
 
-  const llmBaseUrl = readRequired(env, "LLM_BASE_URL", issues);
-  validateUrl(llmBaseUrl, "LLM_BASE_URL", ["http:", "https:"], issues);
-
-  const llmModel = readRequired(env, "LLM_MODEL", issues);
-  const llmApiKey = env.LLM_API_KEY?.trim() || undefined;
+  const llm = parseLlm(env, issues);
 
   const officersRoleId = readSnowflake(env, "OFFICERS_ROLE_ID", issues);
   const membersRoleId = readSnowflake(env, "MEMBERS_ROLE_ID", issues);
@@ -281,11 +295,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   return {
     token,
     databaseUrl,
-    llm: {
-      baseUrl: llmBaseUrl,
-      model: llmModel,
-      ...(llmApiKey !== undefined ? { apiKey: llmApiKey } : {}),
-    },
+    llm,
     roles: {
       officers: officersRoleId,
       members: membersRoleId,

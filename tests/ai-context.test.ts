@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import {
   buildConversationContext,
+  buildModelRequest,
   type ChatMessage,
   collectReplyChain,
   type DisplayNames,
@@ -321,5 +322,63 @@ describe("sanitizeChatText", () => {
     ["a < b and c >> d", "a < b and c >> d"],
   ])("%p becomes %p", (input, expected) => {
     expect(sanitizeChatText(input)).toBe(expected);
+  });
+});
+
+describe("buildModelRequest", () => {
+  test("builds the system prompt, chat context, asker and readable question", async () => {
+    const names: DisplayNames = { ...NO_NAMES, users: new Map([["300000000000000001", "Alex"]]) };
+    const older = chat(1, { text: "is the social tonight?" });
+    const askedAbout = chat(5, { replyToId: "1", text: "I think so" });
+    const fetched: string[] = [];
+
+    const request = await buildModelRequest({
+      question: chat(9, {
+        authorName: "Sam",
+        replyToId: "5",
+        text: "<@300000000000000001>  where\nis it?",
+      }),
+      recent: [chat(4), askedAbout],
+      fetchMessage: async (id) => {
+        fetched.push(id);
+        return id === "1" ? older : null;
+      },
+      names,
+      system: "You are Hiumathy.",
+    });
+
+    expect(request).toEqual({
+      channelId: CHANNEL,
+      system: "You are Hiumathy.",
+      context: [
+        "<<<CHAT LOG START>>>",
+        "Recent chat:",
+        "User4: message 4",
+        "Reply chain:",
+        "User1: is the social tonight?",
+        "Message being asked about:",
+        "User5: I think so",
+        "<<<CHAT LOG END>>>",
+      ].join("\n"),
+      asker: "Sam",
+      question: "@Alex where is it?",
+    });
+    expect(fetched).toEqual(["1"]);
+  });
+
+  test("a question that is no reply has no reply chain and fetches nothing", async () => {
+    const request = await buildModelRequest({
+      question: chat(9, { text: "hello?" }),
+      recent: [chat(4)],
+      fetchMessage: async () => {
+        throw new Error("should not fetch");
+      },
+      names: NO_NAMES,
+      system: "",
+    });
+
+    expect(request.context).toBe(
+      ["<<<CHAT LOG START>>>", "Recent chat:", "User4: message 4", "<<<CHAT LOG END>>>"].join("\n"),
+    );
   });
 });
