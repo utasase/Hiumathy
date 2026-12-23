@@ -56,7 +56,7 @@ These come from the design review. Each one prevents a real bug or leak.
 
 **Personal data**
 - Student emails are stored only as a keyed hash (HMAC, key from the environment). Raw emails, one-time codes and modal input never appear in logs, exceptions, the database or the action log.
-- A failed `/register` gives one generic reply. Never reveal whether someone is a paid member.
+- `/register` never shows in Discord whether someone is a paid member. One-time code problems (wrong, expired, too many tries) may say what went wrong.
 - Data is deleted on the schedule in #45. New tables that hold personal data must be added to that cleanup.
 
 **Permissions and approvals**
