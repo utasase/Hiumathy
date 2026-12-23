@@ -14,6 +14,7 @@ const PAID_MEMBER_KEYS = [
   "GOOGLE_SERVICE_ACCOUNT_EMAIL",
   "GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY",
 ] as const;
+const EMAIL_ADDRESS_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export interface ServiceAccount {
   readonly email: string;
@@ -28,6 +29,12 @@ export interface PaidMembersConfig {
   // HMAC key for student emails and MavIDs.
   readonly hashKey: string;
   readonly serviceAccount: ServiceAccount;
+}
+
+// Brevo, for /register codes (#19). The sender's domain needs Brevo's DNS records.
+export interface EmailConfig {
+  readonly apiKey: string;
+  readonly senderAddress: string;
 }
 
 export interface BotConfig {
@@ -54,6 +61,8 @@ export interface BotConfig {
   readonly enabledModules: readonly ModuleName[];
   // Unset when none of its variables are, e.g. on a test server with no Google account.
   readonly paidMembers?: PaidMembersConfig;
+  // Unset when none of its variables are; nothing can be emailed then.
+  readonly email?: EmailConfig;
 }
 
 export class ConfigError extends Error {
@@ -240,6 +249,33 @@ function parsePaidMembers(
   };
 }
 
+// For an address already trimmed.
+export function isEmailAddress(address: string): boolean {
+  return EMAIL_ADDRESS_PATTERN.test(address);
+}
+
+// Both or neither, like the paid-member settings.
+function parseEmail(
+  env: Record<string, string | undefined>,
+  issues: string[],
+): EmailConfig | undefined {
+  const apiKey = env.BREVO_API_KEY?.trim();
+  const senderAddress = env.EMAIL_SENDER_ADDRESS?.trim();
+  if (!apiKey && !senderAddress) {
+    return undefined;
+  }
+  if (!apiKey) {
+    issues.push("BREVO_API_KEY is required when the email sender is configured");
+  }
+  if (!senderAddress) {
+    issues.push("EMAIL_SENDER_ADDRESS is required when the email sender is configured");
+  } else if (!isEmailAddress(senderAddress)) {
+    issues.push("EMAIL_SENDER_ADDRESS must be an email address");
+  }
+  // With an issue added, loadConfig throws, so nothing is returned to use.
+  return apiKey && senderAddress ? { apiKey, senderAddress } : undefined;
+}
+
 export function loadConfig(env: Record<string, string | undefined> = process.env): BotConfig {
   const issues: string[] = [];
 
@@ -273,6 +309,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 
   const enabledModules = parseEnabledModules(env.ENABLED_MODULES, issues);
   const paidMembers = parsePaidMembers(env, issues);
+  const email = parseEmail(env, issues);
 
   if (issues.length > 0) {
     throw new ConfigError(issues);
@@ -301,5 +338,6 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     },
     enabledModules,
     ...(paidMembers !== undefined ? { paidMembers } : {}),
+    ...(email !== undefined ? { email } : {}),
   };
 }
