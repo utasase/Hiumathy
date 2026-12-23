@@ -376,6 +376,7 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
   const asButton = (interaction: object) => ({
     ...interaction,
     isMessageContextMenuCommand: () => false,
+    isModalSubmit: () => false,
     isButton: () => true,
     isAnySelectMenu: () => false,
     isChannelSelectMenu: () => false,
@@ -430,6 +431,7 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
       values: ["100000000000000011"],
       update: async (options: unknown) => selected.resolve(options),
       isMessageContextMenuCommand: () => false,
+      isModalSubmit: () => false,
       isButton: () => false,
       isAnySelectMenu: () => true,
       isChannelSelectMenu: () => true,
@@ -498,6 +500,7 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
     bot.emit("interactionCreate", {
       customId: "announcement:select-channel:100000000000000010:100000000000000012",
       isMessageContextMenuCommand: () => false,
+      isModalSubmit: () => false,
       isButton: () => false,
       isAnySelectMenu: () => true,
       isChannelSelectMenu: () => false,
