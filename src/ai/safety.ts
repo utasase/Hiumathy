@@ -7,7 +7,8 @@ const MASS_MENTION = /@(everyone|here)/g;
 const ROLE_MENTION = /<@&\d+>/g;
 // Code is matched first and kept as is, so only spacing outside code changes.
 const CODE = String.raw`(\`\`\`[\s\S]*?\`\`\`|\`[^\`\n]*\`)`;
-const SPACE_BEFORE_PUNCTUATION = new RegExp(`${CODE}|(?<=\\S) +(?=[.,;:!?])`, "g");
+// Only before punctuation that ends a word, so `!help` and `?rank` keep their space.
+const SPACE_BEFORE_PUNCTUATION = new RegExp(`${CODE}|(?<=\\S) +(?=[.,;:!?]+(?:\\s|$))`, "g");
 const SPACE_RUN = new RegExp(`${CODE}|(?<=\\S) {2,}`, "g");
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 

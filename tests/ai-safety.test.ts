@@ -47,8 +47,13 @@ describe("safeAnswer links", () => {
   test("removes a link put back together by stripping a role mention", () => {
     expect(safeAnswer("Pay at https:<@&1>//evil.example/login", ALLOWED)).toBe("Pay at");
   });
+
   test("removes a link wrapped in angle brackets, brackets and all", () => {
     expect(safeAnswer("Go to <https://evil.com> now", ALLOWED)).toBe("Go to now");
+  });
+
+  test("removes the bracket in front of a link that is never closed", () => {
+    expect(safeAnswer("Go to <https://evil.com now", ALLOWED)).toBe("Go to now");
   });
 
   test("keeps the text of a masked link whose link is not allowed", () => {
@@ -62,6 +67,22 @@ describe("safeAnswer links", () => {
     expect(safeAnswer("Pay [here](https://example.com/dues).", ALLOWED)).toBe(
       "Pay [here](https://example.com/dues).",
     );
+  });
+
+  test("keeps a masked link whose text is the same allowed link", () => {
+    expect(
+      safeAnswer("Pay at [https://example.com/dues](https://example.com/dues) today", ALLOWED),
+    ).toBe("Pay at [https://example.com/dues](https://example.com/dues) today");
+  });
+
+  test("removes an unknown link used as the text of an allowed masked link", () => {
+    expect(safeAnswer("Pay at [https://evil.com](https://example.com/dues) today", ALLOWED)).toBe(
+      "Pay at [](https://example.com/dues) today",
+    );
+  });
+
+  test("keeps the text of a masked link with spaces around an unknown link", () => {
+    expect(safeAnswer("See [x]( https://evil.com ) now", ALLOWED)).toBe("See x now");
   });
 });
 
@@ -97,6 +118,13 @@ describe("safeAnswer mentions", () => {
 
   test("removes the space a removed mention leaves before punctuation", () => {
     expect(safeAnswer("Ask <@&1>.", ALLOWED)).toBe("Ask.");
+    expect(safeAnswer("Ask <@&1>?!", ALLOWED)).toBe("Ask?!");
+  });
+
+  test("leaves a space before punctuation that starts a word", () => {
+    expect(safeAnswer("Type !help or ?rank to see it", ALLOWED)).toBe(
+      "Type !help or ?rank to see it",
+    );
   });
 
   test("leaves spacing inside code and indentation alone", () => {

@@ -1,10 +1,11 @@
-const HTTP_LINK = /https?:\/\/[^\s<>"'`]+/g;
+// `]` ends a link, so the text of a masked link such as `[https://a.b](https://a.b)` stops before it.
+const HTTP_LINK = /https?:\/\/[^\s<>"'`\]]+/g;
 // Wider than HTTP_LINK: also catches capital schemes, invites and www links with no scheme.
 const LINK_START = String.raw`(?:https?:\/\/|www\.|discord(?:app)?\.(?:gg|com\/invite)\/)`;
-const ANY_LINK = new RegExp(`(<?)(${LINK_START}[^\\s<>"'\`]+)(>?)`, "gi");
+const ANY_LINK = new RegExp(`(<?)(${LINK_START}[^\\s<>"'\`\\]]+)(>?)`, "gi");
 // `[label](link)`. The link may hold one level of balanced parentheses, as in `wiki/A_(b)`.
 const MASKED_LINK = new RegExp(
-  String.raw`\[([^\[\]\n]*)\]\(<?(${LINK_START}[^\s()<>]*(?:\([^\s()<>]*\)[^\s()<>]*)*)>?\)`,
+  String.raw`\[([^\[\]\n]*)\]\( *<?(${LINK_START}[^\s()<>]*(?:\([^\s()<>]*\)[^\s()<>]*)*)>? *\)`,
   "gi",
 );
 const TRAILING_MARKUP = /[*_~|.,;:!?]$/;
@@ -40,7 +41,7 @@ export function collectLinks(texts: readonly string[]): string[] {
 
 /**
  * Removes every link not in `allowedLinks`. A masked link keeps its label, a link in `<>` goes
- * with its brackets, and punctuation trimmed off a bare link stays.
+ * with its brackets, as does a `<` never closed, and punctuation trimmed off a bare link stays.
  */
 export function removeUnknownLinks(text: string, allowedLinks: readonly string[]): string {
   return text
@@ -50,7 +51,7 @@ export function removeUnknownLinks(text: string, allowedLinks: readonly string[]
     .replace(ANY_LINK, (match: string, open: string, raw: string, close: string) => {
       const link = trimLink(raw);
       if (allowedLinks.includes(link)) return match;
-      return open && close ? "" : open + raw.slice(link.length) + close;
+      return open && close ? "" : raw.slice(link.length) + close;
     });
 }
 
