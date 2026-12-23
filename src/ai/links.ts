@@ -1,6 +1,12 @@
 const HTTP_LINK = /https?:\/\/[^\s<>"'`]+/g;
 // Wider than HTTP_LINK: also catches capital schemes, invites and www links with no scheme.
-const ANY_LINK = /( ?)((?:https?:\/\/|www\.|discord(?:app)?\.(?:gg|com\/invite)\/)[^\s<>"'`]+)/gi;
+const LINK_START = String.raw`(?:https?:\/\/|www\.|discord(?:app)?\.(?:gg|com\/invite)\/)`;
+const ANY_LINK = new RegExp(`(<?)(${LINK_START}[^\\s<>"'\`]+)(>?)`, "gi");
+// `[label](link)`. The link may hold one level of balanced parentheses, as in `wiki/A_(b)`.
+const MASKED_LINK = new RegExp(
+  String.raw`\[([^\[\]\n]*)\]\(<?(${LINK_START}[^\s()<>]*(?:\([^\s()<>]*\)[^\s()<>]*)*)>?\)`,
+  "gi",
+);
 const TRAILING_MARKUP = /[*_~|.,;:!?]$/;
 
 function count(text: string, char: string): number {
@@ -33,18 +39,27 @@ export function collectLinks(texts: readonly string[]): string[] {
 }
 
 /**
- * Removes every link not in `allowedLinks`. Punctuation trimmed off a link stays, and a removal
- * between two spaces leaves one.
+ * Removes every link not in `allowedLinks`. A masked link keeps its label, a link in `<>` goes
+ * with its brackets, and punctuation trimmed off a bare link stays.
  */
 export function removeUnknownLinks(text: string, allowedLinks: readonly string[]): string {
-  return text.replace(
-    ANY_LINK,
-    (match: string, space: string, raw: string, offset: number, whole: string) => {
+  return text
+    .replace(MASKED_LINK, (match: string, label: string, link: string) =>
+      allowedLinks.includes(link) ? match : label,
+    )
+    .replace(ANY_LINK, (match: string, open: string, raw: string, close: string) => {
       const link = trimLink(raw);
       if (allowedLinks.includes(link)) return match;
-      const rest = raw.slice(link.length);
-      const next = rest[0] ?? whole[offset + match.length];
-      return (next === " " ? "" : space) + rest;
-    },
-  );
+      return open && close ? "" : open + raw.slice(link.length) + close;
+    });
+}
+
+/** Where the link that `index` falls inside starts, if it falls strictly inside one. */
+export function startOfLinkAround(text: string, index: number): number | undefined {
+  for (const match of text.matchAll(ANY_LINK)) {
+    const [, open = "", link = ""] = match;
+    const start = match.index + open.length;
+    if (start < index && index < start + link.length) return start;
+  }
+  return undefined;
 }

@@ -1,10 +1,15 @@
-import { removeUnknownLinks } from "./links.ts";
+import { removeUnknownLinks, startOfLinkAround } from "./links.ts";
 
 const DISCORD_MESSAGE_LIMIT = 2000;
 // How far back from the cut a space may be and still be cut at.
 const WORD_CUT_WINDOW = 100;
-const MASS_MENTION = /@(everyone|here)\b/g;
-const ROLE_MENTION = /( ?)<@&\d+>/g;
+const MASS_MENTION = /@(everyone|here)/g;
+const ROLE_MENTION = /<@&\d+>/g;
+// Code is matched first and kept as is, so only spacing outside code changes.
+const CODE = String.raw`(\`\`\`[\s\S]*?\`\`\`|\`[^\`\n]*\`)`;
+const SPACE_BEFORE_PUNCTUATION = new RegExp(`${CODE}|(?<=\\S) +(?=[.,;:!?])`, "g");
+const SPACE_RUN = new RegExp(`${CODE}|(?<=\\S) {2,}`, "g");
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 function untilStable(text: string, step: (text: string) => string): string {
   let current = text;
@@ -12,36 +17,42 @@ function untilStable(text: string, step: (text: string) => string): string {
   return current;
 }
 
-// Repeated, because removing one mention can join the text around it into another.
 function stripMentions(text: string): string {
-  return untilStable(text, (current) =>
-    current
-      .replace(MASS_MENTION, "$1")
-      .replace(ROLE_MENTION, (match: string, space: string, offset: number, whole: string) =>
-        whole[offset + match.length] === " " ? "" : space,
-      ),
-  );
+  return text.replace(MASS_MENTION, "$1").replace(ROLE_MENTION, "");
 }
 
-// Counts UTF-16 units like Discord's limit, but never splits an emoji. Prefers a nearby space.
+// Mid-line only, so indentation at the start of a line stays.
+function tidySpaces(text: string): string {
+  return text
+    .replace(SPACE_BEFORE_PUNCTUATION, (_match: string, code?: string) => code ?? "")
+    .replace(SPACE_RUN, (_match: string, code?: string) => code ?? " ");
+}
+
+// Counts UTF-16 units like Discord's limit, but never splits a character such as an emoji.
+// Prefers a nearby space, and never cuts inside a link.
 function cutToLimit(text: string): string {
   if (text.length <= DISCORD_MESSAGE_LIMIT) return text;
-  let head = "";
-  for (const char of text) {
-    if (head.length + char.length > DISCORD_MESSAGE_LIMIT - 1) break;
-    head += char;
+  let end = 0;
+  for (const { segment } of graphemes.segment(text)) {
+    if (end + segment.length > DISCORD_MESSAGE_LIMIT - 1) break;
+    end += segment.length;
   }
+  let head = text.slice(0, end);
   const lastSpace = head.search(/\s\S*$/);
-  if (lastSpace > 0 && lastSpace >= head.length - WORD_CUT_WINDOW) {
-    head = head.slice(0, lastSpace).trimEnd();
+  if (lastSpace > 0 && lastSpace >= end - WORD_CUT_WINDOW) {
+    head = head.slice(0, lastSpace);
+  } else {
+    const linkStart = startOfLinkAround(text, end);
+    if (linkStart !== undefined) head = text.slice(0, linkStart);
   }
-  return `${head}…`;
+  return `${head.trimEnd()}…`;
 }
 
 /** The text to post for a model answer: the last check before it reaches Discord. */
 export function safeAnswer(answer: string, allowedLinks: readonly string[]): string {
-  const text = untilStable(stripMentions(answer), (current) =>
-    removeUnknownLinks(current, allowedLinks),
-  ).trim();
-  return cutToLimit(text);
+  // Together and repeated, because removing a mention can join a link and the reverse.
+  const cleaned = untilStable(answer, (current) =>
+    removeUnknownLinks(stripMentions(current), allowedLinks),
+  );
+  return cutToLimit(tidySpaces(cleaned).trim());
 }
