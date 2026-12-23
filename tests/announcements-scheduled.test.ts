@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import type { Client, ModalSubmitInteraction } from "discord.js";
+import type { ButtonInteraction, Client, ModalSubmitInteraction } from "discord.js";
 import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sql";
 
@@ -8,11 +8,12 @@ import { registerEnabledModules } from "../src/core/bot.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { runMigrations } from "../src/core/db.ts";
 import { createLogger } from "../src/core/logger.ts";
-import { formatChicago, type HandlersByKind, runDueJobs } from "../src/core/scheduler.ts";
+import { formatChicago, type HandlersByKind, runDueJobs, schedule } from "../src/core/scheduler.ts";
 import * as schema from "../src/core/schema.ts";
 
+import { handleConfirmAnnouncement } from "../src/announcements/approval.ts";
 import { announcementsModule } from "../src/announcements/index.ts";
-import { handleScheduleSubmit } from "../src/announcements/scheduled.ts";
+import { handleScheduleSubmit, recoverStuckPosts } from "../src/announcements/scheduled.ts";
 import { createTestDatabase, hasTestDatabase, type TestDatabase } from "./helpers/test-database.ts";
 
 const OFFICER_ROLE = "100000000000000001";
@@ -54,6 +55,17 @@ function minutesAhead(minutes: number): { text: string; runAt: Date } {
   const runAt = new Date(Math.floor((Date.now() + (minutes + 1) * MINUTE) / MINUTE) * MINUTE);
   return { text: formatChicago(runAt), runAt };
 }
+
+const draftMessageOf = (id: string) => ({
+  id,
+  content: "Meeting today",
+  editedTimestamp: null,
+  attachments: new Map(),
+  guild: { roles: { cache: new Map() } },
+});
+
+// What a ready client looks like to the command registration, which then logs and skips.
+const notInAGuild = { guilds: { cache: { first: () => undefined } } };
 
 const notAButton = {
   isMessageContextMenuCommand: () => false,
@@ -278,12 +290,25 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
         channelId: LOG_CHANNEL,
       });
 
+    // Resolves with what is first sent through `fake` once the bot is ready.
+    function nextCall(fake: {
+      mockImplementationOnce(fn: (options: unknown) => unknown): unknown;
+    }) {
+      const called = Promise.withResolvers<unknown>();
+      fake.mockImplementationOnce(async (options: unknown) => {
+        called.resolve(options);
+        return botReply;
+      });
+      return called.promise;
+    }
+
     return {
       draftId,
       draft,
       bulletin,
       other,
       earlierPost,
+      nextCall,
       logChannel,
       botReply,
       startBot,
@@ -446,8 +471,90 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
     expect(await row()).toMatchObject({ status: "published", targetChannelId: OTHER_CHANNEL });
   });
 
-  test("a scheduled post that went out but could not be saved is reported at once", async () => {
-    const { bulletin, logChannel, startBot, schedulePost, row, run } = await setup();
+  const approveButtonOf = (options: unknown): string => {
+    const [actionRow] = (options as { components: { toJSON(): unknown }[] }).components;
+    const json = actionRow?.toJSON() as { components: { custom_id: string }[] };
+    return json.components[0]?.custom_id ?? "";
+  };
+
+  // Moves the scheduled post back in time, as if the bot had been off since before it was due.
+  async function dueMinutesAgo(minutes: number, status?: "missed") {
+    await database.db
+      .update(schema.scheduledJobs)
+      .set({ runAt: new Date(Date.now() - minutes * MINUTE), ...(status ? { status } : {}) });
+  }
+
+  test.each([
+    ["is still waiting, 20 minutes late", undefined],
+    ["was already marked missed", "missed" as const],
+  ])(
+    "a post missed while the bot was offline needs approving again (job %s)",
+    async (_label, status) => {
+      const {
+        draftId,
+        bulletin,
+        logChannel,
+        botReply,
+        nextCall,
+        startBot,
+        schedulePost,
+        row,
+        jobs,
+        run,
+      } = await setup();
+      await schedulePost(minutesAhead(5).text);
+      const id = (await row())?.id;
+      await dueMinutesAgo(20, status);
+
+      const { client, jobHandlers } = await startBot();
+      const prompt = nextCall(botReply.edit);
+      const logged = nextCall(logChannel.send);
+      client.emit("clientReady", notInAGuild);
+
+      expect(approveButtonOf(await prompt)).toBe(`announcement:approve:${draftId}`);
+      expect(await logged).toEqual({
+        content: `Scheduled post #${id} was missed while the bot was offline; it needs approving again.`,
+        allowedMentions: { parse: [] },
+      });
+      expect((await row())?.status).toBe("pending");
+      expect((await jobs()).filter((job) => job.status === "pending")).toEqual([]);
+      await run(jobHandlers, new Date());
+      expect(bulletin.send).not.toHaveBeenCalled();
+    },
+  );
+
+  test("a post due a few minutes ago at startup still goes out", async () => {
+    const { bulletin, startBot, schedulePost, row, run } = await setup();
+    await schedulePost(minutesAhead(5).text);
+    await dueMinutesAgo(5);
+
+    const { client, jobHandlers } = await startBot();
+    client.emit("clientReady", notInAGuild);
+    await run(jobHandlers, new Date());
+
+    expect(bulletin.send).toHaveBeenCalledTimes(1);
+    expect((await row())?.status).toBe("published");
+  });
+
+  test("a post that would be missed moments after startup counts as missed", async () => {
+    const { draftId, logChannel, botReply, nextCall, startBot, schedulePost, row } = await setup();
+    await schedulePost(minutesAhead(5).text);
+    // Still inside the 15-minute window, but too close to its end to count on the scheduler.
+    await dueMinutesAgo(12);
+
+    const { client } = await startBot();
+    const prompt = nextCall(botReply.edit);
+    const logged = nextCall(logChannel.send);
+    client.emit("clientReady", notInAGuild);
+
+    expect(approveButtonOf(await prompt)).toBe(`announcement:approve:${draftId}`);
+    expect(await logged).toMatchObject({ content: expect.stringContaining("was missed") });
+    expect((await row())?.status).toBe("pending");
+  });
+
+  test("a scheduled post that went out but could not be saved is reported at once, and at startup", async () => {
+    const { bulletin, logChannel, botReply, nextCall, startBot, schedulePost, row, run } =
+      await setup();
     const { text, runAt } = minutesAhead(5);
     await schedulePost(text);
     const id = (await row())?.id;
@@ -478,6 +585,18 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
       allowedMentions: { parse: [] },
     });
     expect((await row())?.status).toBe("publishing");
+
+    const { client } = await startBot();
+    const prompt = nextCall(botReply.edit);
+    const logged = nextCall(logChannel.send);
+    client.emit("clientReady", notInAGuild);
+
+    await prompt;
+    expect(await logged).toEqual({
+      content: `Scheduled post #${id} went out but couldn't be saved; check it before approving it again.`,
+      allowedMentions: { parse: [] },
+    });
+    expect((await row())?.status).toBe("pending");
   });
 
   test("a post with no recorded approver names nobody as its approver", async () => {
@@ -507,5 +626,77 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
       "Posted To",
     ]);
     expect(JSON.stringify(embed)).not.toContain("unknown");
+  });
+
+  test("a scheduled post interrupted while posting gets its Approve button back", async () => {
+    const { draftId, logChannel, botReply, nextCall, startBot, row } = await setup();
+    const [draftRow] = await database.db
+      .update(schema.draftedAnnouncements)
+      .set({ status: "publishing" })
+      .where(eq(schema.draftedAnnouncements.draftMessageId, draftId))
+      .returning();
+    await schedule(database.db, {
+      kind: "announcement.post",
+      key: `announcement:${draftRow?.id}`,
+      runAt: new Date(Date.now() - MINUTE),
+    });
+    await database.db.update(schema.scheduledJobs).set({ status: "running" });
+
+    const { client } = await startBot();
+    const prompt = nextCall(botReply.edit);
+    const logged = nextCall(logChannel.send);
+    client.emit("clientReady", notInAGuild);
+
+    expect(approveButtonOf(await prompt)).toBe(`announcement:approve:${draftId}`);
+    expect(await logged).toEqual({
+      content:
+        `Scheduled post #${draftRow?.id} was interrupted while posting; ` +
+        "check whether it went out before approving it again.",
+      allowedMentions: { parse: [] },
+    });
+    expect((await row())?.status).toBe("pending");
+  });
+
+  test("a Confirm cut off by a restart is not taken for an earlier scheduled post", async () => {
+    const { draftId, bulletin, row } = await setup();
+    const [draftRow] = await database.db
+      .select()
+      .from(schema.draftedAnnouncements)
+      .where(eq(schema.draftedAnnouncements.draftMessageId, draftId));
+    // An earlier scheduled post of this draft failed before it went out, leaving its job record.
+    await schedule(database.db, {
+      kind: "announcement.post",
+      key: `announcement:${draftRow?.id}`,
+      runAt: new Date(Date.now() - MINUTE),
+    });
+    await database.db.update(schema.scheduledJobs).set({ status: "failed" });
+
+    const sending = Promise.withResolvers<void>();
+    bulletin.send.mockImplementationOnce(() => {
+      sending.resolve();
+      return new Promise(() => {}); // the restart cuts it off here
+    });
+    const fetchChannel = async (id: string) => (id === BULLETIN_CHANNEL ? bulletin : null);
+    void handleConfirmAnnouncement(
+      {
+        customId: `announcement:confirm:${draftId}:${BULLETIN_CHANNEL}:${BOT_REPLY}`,
+        guildId: GUILD,
+        member: { roles: [OFFICER_ROLE] },
+        user: { id: APPROVER },
+        message: { createdTimestamp: Date.now() },
+        channel: { messages: { fetch: async () => draftMessageOf(draftId) } },
+        client: { user: BOT, channels: { fetch: fetchChannel } },
+        deferUpdate: async () => {},
+        editReply: async () => {},
+      } as unknown as ButtonInteraction,
+      OFFICER_ROLE,
+      database.db,
+      logger,
+      LOG_CHANNEL,
+    );
+    await sending.promise;
+    expect((await row())?.status).toBe("publishing");
+
+    expect(await recoverStuckPosts(database.db, new Date())).toEqual([]);
   });
 });

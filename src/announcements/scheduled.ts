@@ -1,6 +1,8 @@
 import {
   ActionRowBuilder,
+  ButtonBuilder,
   type ButtonInteraction,
+  ButtonStyle,
   type Client,
   EmbedBuilder,
   ModalBuilder,
@@ -8,18 +10,26 @@ import {
   TextInputBuilder,
   TextInputStyle,
 } from "discord.js";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 
 import { ANNOUNCEMENT_APPROVE_ACTION, postAction, recordAction } from "../core/action_logger.ts";
 import type { Database } from "../core/db.ts";
 import { errorType, type Logger } from "../core/logger.ts";
-import { formatChicago, parseChicagoDateTime, schedule, unschedule } from "../core/scheduler.ts";
+import {
+  findJobs,
+  formatChicago,
+  isTooLate,
+  parseChicagoDateTime,
+  schedule,
+  unschedule,
+} from "../core/scheduler.ts";
 import { draftedAnnouncements, type JobDetails } from "../core/schema.ts";
 
 import {
   alreadyHandledReply,
   authorizeOfficer,
   byDraft,
+  type DraftRow,
   finishWith,
   lastApproverId,
   openReview,
@@ -41,6 +51,9 @@ const WHEN_INPUT_ID = "when";
 const TIME_EXAMPLE = "2027-01-15 18:00";
 // About 6 months; it also keeps a scheduled draft well inside the data cleanup's year.
 const MAX_AHEAD_MS = 183 * 24 * 60 * 60_000;
+// The scheduler starts a little after startup recovery, so a post this close to being missed is
+// treated as missed already, rather than left for the scheduler to drop without a word.
+const RECOVERY_MARGIN_MS = 5 * 60_000;
 
 // One scheduled post per draft at a time, so a restart can never add it twice.
 export const scheduledPostKey = (draftRowId: number): string => `announcement:${draftRowId}`;
@@ -71,6 +84,11 @@ interface PostDetails {
   readonly approvedAt: number;
 }
 
+interface StuckPost {
+  readonly draft: DraftRow;
+  readonly reason: "missed" | "interrupted" | "unsaved";
+}
+
 // #endregion
 
 // #region Helpers
@@ -93,6 +111,18 @@ function timeProblem(text: string, now: number): Date | string {
   if (at <= now) return "Pick a time in the future.";
   if (at > now + MAX_AHEAD_MS) return "Pick a time within the next 6 months.";
   return parsed.instant;
+}
+
+export function buildScheduleRow(
+  draftMessageId: string,
+  botReplyId: string,
+): ActionRowBuilder<ButtonBuilder> {
+  const button = new ButtonBuilder()
+    .setCustomId(`${SCHEDULE_BUTTON_PREFIX}${draftMessageId}:${botReplyId}`)
+    .setLabel("Post at a set time")
+    .setStyle(ButtonStyle.Secondary);
+
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(button);
 }
 
 // #endregion
@@ -268,9 +298,7 @@ export async function postScheduledAnnouncement(
     if (error instanceof PostedButNotSavedError) {
       posted = true;
       await settleFollowUps(logger, "Could not report an unsaved scheduled post", [
-        postAction(client, actionLogChannelId, {
-          content: `Scheduled post #${draft.id} went out but couldn't be saved; check it before approving it again.`,
-        }),
+        postAction(client, actionLogChannelId, { content: STUCK_REPORTS.unsaved(draft.id) }),
       ]);
     }
     throw error;
@@ -286,6 +314,77 @@ export async function postScheduledAnnouncement(
       ]);
     }
   }
+}
+
+// Run at startup, before the scheduler starts, so a job still `running` was cut off by the
+// restart. Puts back to pending every scheduled draft whose post will not run, and every draft cut
+// off while its scheduled post was going out.
+export async function recoverStuckPosts(db: Database, now: Date): Promise<StuckPost[]> {
+  const drafts = await db
+    .select()
+    .from(draftedAnnouncements)
+    .where(inArray(draftedAnnouncements.status, ["scheduled", "publishing"]));
+  const jobs = new Map(
+    (
+      await findJobs(
+        db,
+        drafts.map((draft) => scheduledPostKey(draft.id)),
+      )
+    ).map((job) => [job.key, job]),
+  );
+
+  const soon = new Date(now.getTime() + RECOVERY_MARGIN_MS);
+  const stuck = drafts.flatMap((draft): StuckPost[] => {
+    const job = jobs.get(scheduledPostKey(draft.id));
+    if (draft.status === "scheduled") {
+      const willRun = job?.status === "pending" && !isTooLate(job.runAt, soon);
+      return willRun ? [] : [{ draft, reason: "missed" }];
+    }
+    // A scheduled post fails while publishing only once it has gone out; see the job.
+    if (job?.status === "failed") return [{ draft, reason: "unsaved" }];
+    return job?.status === "running" ? [{ draft, reason: "interrupted" }] : [];
+  });
+
+  if (stuck.length === 0) return stuck;
+  await db.transaction(async (tx) => {
+    for (const { draft } of stuck) {
+      await tx
+        .update(draftedAnnouncements)
+        .set({ status: "pending" })
+        .where(
+          and(eq(draftedAnnouncements.id, draft.id), eq(draftedAnnouncements.status, draft.status)),
+        );
+      await unschedule(tx, scheduledPostKey(draft.id));
+    }
+  });
+  return stuck;
+}
+
+const STUCK_REPORTS: Readonly<Record<StuckPost["reason"], (id: number) => string>> = {
+  missed: (id) =>
+    `Scheduled post #${id} was missed while the bot was offline; it needs approving again.`,
+  interrupted: (id) =>
+    `Scheduled post #${id} was interrupted while posting; ` +
+    "check whether it went out before approving it again.",
+  unsaved: (id) =>
+    `Scheduled post #${id} went out but couldn't be saved; check it before approving it again.`,
+};
+
+// Once Discord is ready: gives each stuck draft its Approve button back and tells the officers.
+export async function reportStuckPosts(
+  client: Client,
+  stuck: readonly StuckPost[],
+  actionLogChannelId: string,
+  logger: Logger,
+): Promise<void> {
+  await settleFollowUps(
+    logger,
+    "Could not report a stuck scheduled post",
+    stuck.flatMap(({ draft, reason }) => [
+      restorePendingPrompt(client, draft),
+      postAction(client, actionLogChannelId, { content: STUCK_REPORTS[reason](draft.id) }),
+    ]),
+  );
 }
 
 // #endregion

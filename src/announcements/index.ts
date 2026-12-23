@@ -23,6 +23,8 @@ import {
   handleScheduleButton,
   handleScheduleSubmit,
   postScheduledAnnouncement,
+  recoverStuckPosts,
+  reportStuckPosts,
   SCHEDULE_BUTTON_PREFIX,
   SCHEDULE_MODAL_PREFIX,
   SCHEDULED_POST_JOB,
@@ -33,6 +35,13 @@ const MIN_DRAFT_LENGTH: number = 200;
 export const announcementsModule: BotModule = {
   name: "announcements",
   register: async ({ client, config, logger, db }) => {
+    // Before the reset below, which would hide a scheduled post cut off while it was going out.
+    const stuck = await recoverStuckPosts(db, new Date());
+    if (stuck.length > 0) {
+      client.once(Events.ClientReady, () => {
+        void reportStuckPosts(client, stuck, config.channels.actionLog, logger);
+      });
+    }
     await db
       .update(draftedAnnouncements)
       .set({ status: "pending" })
