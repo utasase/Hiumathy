@@ -9,8 +9,10 @@ import { createLogger } from "../src/core/logger.ts";
 import type { BotContext } from "../src/core/module.ts";
 import {
   actionLog,
+  codeEmailsToAddress,
   draftedAnnouncements,
   paidMembers,
+  registrationDays,
   registryLinks,
   scheduledJobs,
   verificationCodes,
@@ -142,7 +144,9 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
     await database.db.delete(scheduledJobs);
     await database.db.delete(paidMembers);
     await database.db.delete(verificationCodes);
+    await database.db.delete(registrationDays);
     await database.db.delete(registryLinks);
+    await database.db.delete(codeEmailsToAddress);
   });
 
   test("deletes drafts published a year ago or more and keeps the rest", async () => {
@@ -177,6 +181,8 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
       unpublishedDrafts: 0,
       paidMemberRows: 0,
       expiredCodes: 0,
+      registrationDays: 0,
+      addressDays: 0,
       registryLinks: 0,
     });
     expect(await remainingActionTargets()).toEqual(["364-days", "yesterday"]);
@@ -198,6 +204,8 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
       unpublishedDrafts: 0,
       paidMemberRows: 0,
       expiredCodes: 0,
+      registrationDays: 0,
+      addressDays: 0,
       registryLinks: 0,
     });
     expect(await remainingActionTargets()).toEqual(["feb-28-after-cutoff"]);
@@ -222,6 +230,8 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
       unpublishedDrafts: 2,
       paidMemberRows: 0,
       expiredCodes: 0,
+      registrationDays: 0,
+      addressDays: 0,
       registryLinks: 0,
     });
     expect(await remainingDrafts()).toEqual([
@@ -313,6 +323,45 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
     expect(rows).toEqual([{ discordUserId: "200000000000000013" }]);
   });
 
+  test("deletes registration days from before today in Chicago", async () => {
+    for (const day of ["2026-10-17", "2026-10-18", "2026-10-19"]) {
+      await database.db
+        .insert(registrationDays)
+        .values({ discordUserId: "200000000000000011", day, codesSent: 1 });
+    }
+
+    // 0:30 on October 19 in Chicago, 5:30 in UTC.
+    const deleted = await deleteExpiredData(
+      database.db,
+      new Date("2026-10-19T05:30:00.000Z"),
+      BOT_ID,
+    );
+
+    expect(deleted.registrationDays).toBe(2);
+    const rows = await database.db.select({ day: registrationDays.day }).from(registrationDays);
+    expect(rows).toEqual([{ day: "2026-10-19" }]);
+  });
+
+  test("deletes per-address code email counts from before today in Chicago", async () => {
+    for (const day of ["2026-10-18", "2026-10-19"]) {
+      await database.db
+        .insert(codeEmailsToAddress)
+        .values({ emailHash: "fake-email-hash", day, sent: 1 });
+    }
+
+    const deleted = await deleteExpiredData(
+      database.db,
+      new Date("2026-10-19T05:30:00.000Z"),
+      BOT_ID,
+    );
+
+    expect(deleted.addressDays).toBe(1);
+    const rows = await database.db
+      .select({ day: codeEmailsToAddress.day })
+      .from(codeEmailsToAddress);
+    expect(rows).toEqual([{ day: "2026-10-19" }]);
+  });
+
   test("deletes registry links once no paid-member row has their email", async () => {
     await addPaidMember("2025-26");
     await database.db.insert(registryLinks).values([
@@ -346,6 +395,8 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
           "1 action log entry older than 1 year, " +
           "0 unpublished announcement drafts older than 1 month, " +
           "0 paid-member rows from before last school year, 0 expired one-time codes, " +
+          "0 registration days from before today, " +
+          "0 code email counts per address from before today, " +
           "and 0 registry links with no paid-member row left.",
         allowedMentions: { parse: [] },
       },
@@ -393,6 +444,8 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
           "0 action log entries older than 1 year, " +
           "0 unpublished announcement drafts older than 1 month, " +
           "0 paid-member rows from before last school year, 0 expired one-time codes, " +
+          "0 registration days from before today, " +
+          "0 code email counts per address from before today, " +
           "and 0 registry links with no paid-member row left.",
         allowedMentions: { parse: [] },
       },
