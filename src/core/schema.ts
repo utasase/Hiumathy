@@ -61,3 +61,10 @@ export const actionLog = pgTable("action_log", {
   targetId: text("target_id").notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 });
+
+// Where officers turned the AI off (#9): a channel ID, or `all` for the whole server. No row means
+// on. Holds only channel IDs, so it is not personal data and stays out of the #45 cleanup.
+export const aiOff = pgTable("ai_off", {
+  scope: text("scope").primaryKey(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
