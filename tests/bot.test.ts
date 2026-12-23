@@ -236,6 +236,132 @@ describe("registerEnabledModules", () => {
   });
 });
 
+describe("buttons and menus", () => {
+  const button = (customId: string) => ({
+    customId,
+    isButton: () => true,
+    isAnySelectMenu: () => false,
+  });
+  const menu = (customId: string) => ({
+    customId,
+    isButton: () => false,
+    isAnySelectMenu: () => true,
+  });
+
+  test("routes a button or menu to the handler for its customId prefix", async () => {
+    const handled: string[] = [];
+    const client = new FakeDiscordClient();
+    await registerEnabledModules({
+      config: makeConfig("points,meetings"),
+      modules: [
+        {
+          name: "points",
+          register: () => ({
+            buttons: {
+              "quota:approve:": async (i) => void handled.push(`approve ${i.customId}`),
+              "quota:reject:": async (i) => void handled.push(`reject ${i.customId}`),
+            },
+          }),
+        },
+        {
+          name: "meetings",
+          register: () => ({
+            menus: { "poll:vote:": async (i) => void handled.push(`vote ${i.customId}`) },
+          }),
+        },
+      ],
+      client,
+      database: new FakeDatabase(),
+      logWriter: () => {},
+    });
+
+    client.emit(Events.InteractionCreate, button("quota:reject:1234"));
+    client.emit(Events.InteractionCreate, menu("poll:vote:77"));
+    client.emit(Events.InteractionCreate, button("unknown:thing:1"));
+    await settle();
+
+    expect(handled).toEqual(["reject quota:reject:1234", "vote poll:vote:77"]);
+  });
+
+  test("a button created before a restart still works after it", async () => {
+    const database = new FakeDatabase();
+    const handled: string[] = [];
+    const points: BotModule<FakeDiscordClient> = {
+      name: "points",
+      register: () => ({
+        buttons: { "quota:approve:": async (i) => void handled.push(i.customId) },
+      }),
+    };
+    const register = (client: FakeDiscordClient) =>
+      registerEnabledModules({
+        config: makeConfig("points"),
+        modules: [points],
+        client,
+        database,
+        logWriter: () => {},
+      });
+
+    await register(new FakeDiscordClient());
+    const afterRestart = new FakeDiscordClient();
+    await register(afterRestart);
+    afterRestart.emit(Events.InteractionCreate, button("quota:approve:1234"));
+    await settle();
+
+    expect(handled).toEqual(["quota:approve:1234"]);
+  });
+
+  test("rejects two handlers for the same button prefix", async () => {
+    await expect(
+      registerEnabledModules({
+        config: makeConfig("points,announcements"),
+        modules: [
+          {
+            name: "points",
+            register: () => ({ buttons: { "shared:approve:": async () => {} } }),
+          },
+          {
+            name: "announcements",
+            register: () => ({ buttons: { "shared:approve:": async () => {} } }),
+          },
+        ],
+        client: new FakeDiscordClient(),
+        database: new FakeDatabase(),
+        logWriter: () => {},
+      }),
+    ).rejects.toThrow('Two handlers for button "shared:approve:"');
+  });
+
+  test("logs a failing handler's error type without its message", async () => {
+    const lines: string[] = [];
+    const client = new FakeDiscordClient();
+    await registerEnabledModules({
+      config: makeConfig("points"),
+      modules: [
+        {
+          name: "points",
+          register: () => ({
+            buttons: {
+              "quota:approve:": async () => {
+                throw new TypeError("student@example.edu");
+              },
+            },
+          }),
+        },
+      ],
+      client,
+      database: new FakeDatabase(),
+      logWriter: (_level, line) => void lines.push(line),
+    });
+
+    client.emit(Events.InteractionCreate, button("quota:approve:1234"));
+    await settle();
+
+    const failure = lines.find((line) => line.includes("Button or menu handler failed"));
+    expect(failure).toContain('{"prefix":"quota:approve:","error":"TypeError"}');
+    expect(lines.join("\n")).not.toContain("student@example.edu");
+  });
+});
+
 describe("startBot", () => {
   test("logs in, reports online, and destroys the client once on stop", async () => {
     const logs: string[] = [];
