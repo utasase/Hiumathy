@@ -1,13 +1,21 @@
 // Deletes personal data past the limits in #45. Each table that holds personal data adds its
 // limit here when it is created.
 
-import { and, eq, gt, inArray, lt, lte, max, notInArray, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, lt, lte, max, notInArray, sql } from "drizzle-orm";
 
 import { ANNOUNCEMENT_APPROVE_ACTION, count, postAction, recordAction } from "./action_logger.ts";
 import type { Database } from "./db.ts";
 import type { BotContext, ModuleSetup } from "./module.ts";
 import { chicagoDate, nextChicagoTime, schedule } from "./scheduler.ts";
-import { actionLog, draftedAnnouncements, paidMembers } from "./schema.ts";
+import {
+  actionLog,
+  codeEmailsToAddress,
+  draftedAnnouncements,
+  paidMembers,
+  registrationDays,
+  registryLinks,
+  verificationCodes,
+} from "./schema.ts";
 
 export const DATA_CLEANUP_JOB = "data-cleanup";
 const CLEANUP_HOUR = 4;
@@ -18,6 +26,10 @@ export interface DeletedCounts {
   readonly actionLogEntries: number;
   readonly unpublishedDrafts: number;
   readonly paidMemberRows: number;
+  readonly expiredCodes: number;
+  readonly registrationDays: number;
+  readonly addressDays: number;
+  readonly registryLinks: number;
 }
 
 // Last school year's label, e.g. `2025-26` on any day from 2026-08-01 to 2027-07-31 in Chicago.
@@ -98,33 +110,57 @@ export async function deleteExpiredData(
       .delete(paidMembers)
       .where(lt(paidMembers.schoolYear, lastSchoolYear(now)))
       .returning({ id: paidMembers.id });
+    // Used codes are deleted when used, so only expired ones are left.
+    const codes = await tx
+      .delete(verificationCodes)
+      .where(lte(verificationCodes.expiresAt, now))
+      .returning({ discordUserId: verificationCodes.discordUserId });
+    // The daily code limit and help requests only look at today.
+    const days = await tx
+      .delete(registrationDays)
+      .where(lt(registrationDays.day, chicagoDate(now)))
+      .returning({ discordUserId: registrationDays.discordUserId });
+    const addressDays = await tx
+      .delete(codeEmailsToAddress)
+      .where(lt(codeEmailsToAddress.day, chicagoDate(now)))
+      .returning({ emailHash: codeEmailsToAddress.emailHash });
+    // After the paid-member delete: lists are kept until a year after their school year ends,
+    // so a link with no row left lapsed a year or more ago.
+    const paidEmails = tx
+      .select({ emailHash: paidMembers.emailHash })
+      .from(paidMembers)
+      .where(isNotNull(paidMembers.emailHash));
+    const links = await tx
+      .delete(registryLinks)
+      .where(notInArray(registryLinks.emailHash, paidEmails))
+      .returning({ discordUserId: registryLinks.discordUserId });
     await recordAction(tx, { actorId: botId, action: CLEANUP_ACTION, targetId: now.toISOString() });
     return {
       publishedDrafts: drafts.length,
       actionLogEntries: entries.length,
       unpublishedDrafts: unpublished.length,
       paidMemberRows: members.length,
+      expiredCodes: codes.length,
+      registrationDays: days.length,
+      addressDays: addressDays.length,
+      registryLinks: links.length,
     };
   });
 }
 
 function summarize(deleted: DeletedCounts): string {
-  const drafts = count(
-    deleted.publishedDrafts,
-    "published announcement draft",
-    "published announcement drafts",
-  );
-  const entries = count(deleted.actionLogEntries, "action log entry", "action log entries");
-  const unpublished = count(
-    deleted.unpublishedDrafts,
-    "unpublished announcement draft",
-    "unpublished announcement drafts",
-  );
-  const members = count(deleted.paidMemberRows, "paid-member row", "paid-member rows");
-  return (
-    `Data cleanup: deleted ${drafts} and ${entries} older than 1 year, ` +
-    `${unpublished} older than 1 month, and ${members} from before last school year.`
-  );
+  const parts = [
+    `${count(deleted.publishedDrafts, "published announcement draft", "published announcement drafts")} older than 1 year`,
+    `${count(deleted.actionLogEntries, "action log entry", "action log entries")} older than 1 year`,
+    `${count(deleted.unpublishedDrafts, "unpublished announcement draft", "unpublished announcement drafts")} older than 1 month`,
+    `${count(deleted.paidMemberRows, "paid-member row", "paid-member rows")} from before last school year`,
+    count(deleted.expiredCodes, "expired one-time code", "expired one-time codes"),
+    `${count(deleted.registrationDays, "registration day", "registration days")} from before today`,
+    `${count(deleted.addressDays, "code email count per address", "code email counts per address")} from before today`,
+    `${count(deleted.registryLinks, "registry link", "registry links")} with no paid-member row left`,
+  ];
+  const last = parts.pop();
+  return `Data cleanup: deleted ${parts.join(", ")}, and ${last}.`;
 }
 
 // Runs on every startup, whichever modules are enabled. The daily run is keyed by its date, so

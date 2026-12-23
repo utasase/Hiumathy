@@ -11,6 +11,7 @@ import { chicagoDate, nextChicagoTime, schedule } from "../core/scheduler.ts";
 import { type MembershipKind, paidMembers } from "../core/schema.ts";
 
 import { readSheetRows, SheetReadError } from "./google_sheets.ts";
+import { importHashKey, keyedHash } from "./keyed_hash.ts";
 
 export const PAID_MEMBERS_SYNC_JOB = "paid-members-sync";
 // After the 4:00 data cleanup.
@@ -190,28 +191,13 @@ export function parsePaidMemberSheet(
   return { entries, undatedSemesterRows, rowsWithoutId, outsideSchoolYearRows };
 }
 
-async function importHashKey(hashKey: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(hashKey),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-}
-
-async function hashWith(key: CryptoKey, identifier: MemberIdentifier): Promise<string> {
+function hashMemberId(key: CryptoKey, identifier: MemberIdentifier): Promise<string> {
   // Prefixed so an email and a MavID never hash alike.
   const value =
     "email" in identifier
       ? `email:${identifier.email.trim().toLowerCase()}`
       : `mavid:${identifier.mavId.trim()}`;
-  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(value));
-  return Buffer.from(signature).toString("hex");
-}
-
-async function hashMemberId(hashKey: string, identifier: MemberIdentifier): Promise<string> {
-  return hashWith(await importHashKey(hashKey), identifier);
+  return keyedHash(key, value);
 }
 
 // Whether the person had paid on `on`'s date in Chicago, by email or MavID.
@@ -221,7 +207,7 @@ export async function isPaidMember(
   identifier: MemberIdentifier,
   on: Date,
 ): Promise<boolean> {
-  const hash = await hashMemberId(hashKey, identifier);
+  const hash = await hashMemberId(await importHashKey(hashKey), identifier);
   const column = "email" in identifier ? paidMembers.emailHash : paidMembers.mavIdHash;
   const day = chicagoDate(on);
   const [row] = await db
@@ -267,8 +253,8 @@ async function replacePaidMembers(
   const rows = await Promise.all(
     entries.map(async (entry) => ({
       schoolYear: settings.schoolYear,
-      emailHash: entry.email ? await hashWith(key, { email: entry.email }) : null,
-      mavIdHash: entry.mavId ? await hashWith(key, { mavId: entry.mavId }) : null,
+      emailHash: entry.email ? await hashMemberId(key, { email: entry.email }) : null,
+      mavIdHash: entry.mavId ? await hashMemberId(key, { mavId: entry.mavId }) : null,
       name: entry.name,
       membership: entry.membership,
       paidOn: entry.paidOn,

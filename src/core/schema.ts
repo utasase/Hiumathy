@@ -6,12 +6,15 @@ import { sql } from "drizzle-orm";
 import {
   bigint,
   bigserial,
+  boolean,
   check,
   date,
   index,
+  integer,
   jsonb,
   pgEnum,
   pgTable,
+  primaryKey,
   text,
   timestamp,
 } from "drizzle-orm/pg-core";
@@ -102,3 +105,52 @@ export const paidMembers = pgTable(
     ),
   ],
 );
+
+// The one-time code /register (#19) emailed to a Discord account, at most one per account. The
+// code and the email it was sent to are stored only as keyed hashes. An email that is not on the
+// paid list gets a row too, with `eligible` false, so checking a code never shows whether someone
+// paid. Rows are deleted once used, locked or seen expired; the #45 data cleanup deletes the rest.
+export const verificationCodes = pgTable("verification_codes", {
+  discordUserId: text("discord_user_id").primaryKey(),
+  emailHash: text("email_hash").notNull(),
+  codeHash: text("code_hash").notNull(),
+  eligible: boolean("eligible").notNull(),
+  wrongAttempts: integer("wrong_attempts").notNull().default(0),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+});
+
+// Each Discord account's /register activity on one day in Chicago: codes emailed (for the daily
+// limit), the latest outcome (for officers, when the member asks for help) and whether they
+// asked. The #45 data cleanup deletes days before today.
+export const registrationDays = pgTable(
+  "registration_days",
+  {
+    discordUserId: text("discord_user_id").notNull(),
+    day: date("day", { mode: "string" }).notNull(),
+    codesSent: integer("codes_sent").notNull().default(0),
+    lastOutcome: text("last_outcome"),
+    helpRequested: boolean("help_requested").notNull().default(false),
+  },
+  (table) => [primaryKey({ columns: [table.discordUserId, table.day] })],
+);
+
+// How many codes were emailed to each address (as its keyed hash) on each day in Chicago, so
+// several Discord accounts can't flood one inbox. The #45 data cleanup deletes days before today.
+export const codeEmailsToAddress = pgTable(
+  "code_emails_to_address",
+  {
+    emailHash: text("email_hash").notNull(),
+    day: date("day", { mode: "string" }).notNull(),
+    sent: integer("sent").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.emailHash, table.day] })],
+);
+
+// A Discord account linked to a paid member's email hash by /register. One account per member.
+// The #45 data cleanup deletes a link once no paid-member row has its email: a year or more
+// after the membership ended.
+export const registryLinks = pgTable("registry_links", {
+  discordUserId: text("discord_user_id").primaryKey(),
+  emailHash: text("email_hash").notNull().unique(),
+  linkedAt: timestamp("linked_at", { withTimezone: true }).defaultNow().notNull(),
+});
