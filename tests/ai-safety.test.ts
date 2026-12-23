@@ -77,7 +77,7 @@ describe("safeAnswer links", () => {
 
   test("removes an unknown link used as the text of an allowed masked link", () => {
     expect(safeAnswer("Pay at [https://evil.com](https://example.com/dues) today", ALLOWED)).toBe(
-      "Pay at [](https://example.com/dues) today",
+      "Pay at https://example.com/dues today",
     );
   });
 

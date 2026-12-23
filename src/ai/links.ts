@@ -45,9 +45,11 @@ export function collectLinks(texts: readonly string[]): string[] {
  */
 export function removeUnknownLinks(text: string, allowedLinks: readonly string[]): string {
   return text
-    .replace(MASKED_LINK, (match: string, label: string, link: string) =>
-      allowedLinks.includes(link) ? match : label,
-    )
+    .replace(MASKED_LINK, (match: string, label: string, link: string) => {
+      if (!allowedLinks.includes(link)) return label;
+      // A label emptied by removing a link in it would hide the link, so show it bare.
+      return label.trim() ? match : link;
+    })
     .replace(ANY_LINK, (match: string, open: string, raw: string, close: string) => {
       const link = trimLink(raw);
       if (allowedLinks.includes(link)) return match;
