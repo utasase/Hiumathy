@@ -1,3 +1,5 @@
+import type { ModelRequest } from "./model-client.ts";
+
 export type ChatAttachment = {
   name: string;
   kind: "image" | "file";
@@ -38,26 +40,35 @@ const END_MARKER = "<<<CHAT LOG END>>>";
 // One mixed class, so a removed run never leaves brackets on both sides to join into a new one.
 const ANGLE_BRACKET_RUN = /[<>‹›«»〈〉《》⟨⟩⟪⟫❮❯⦑⦒\u2329\u232a]{3,}/gu;
 
+export type MessageFetcher = (id: string) => Promise<ChatMessage | null>;
+
 /**
- * Walks the reply chain back from the message being asked about. Messages already in
- * `alreadyFetched` are reused so a chain inside the recent batch costs no extra API calls.
+ * Walks the reply chain back from the message with `askedAboutId`, the one being asked about.
+ * Messages already in `alreadyFetched` are reused so a chain inside the recent batch costs no
+ * extra API calls. Empty if that message is gone.
  */
 export async function collectReplyChain(
-  askedAbout: ChatMessage,
+  askedAboutId: string,
   alreadyFetched: readonly ChatMessage[],
-  fetchMessage: (id: string) => Promise<ChatMessage | null>,
+  fetchMessage: MessageFetcher,
 ): Promise<ChatMessage[]> {
   // discord.js rejects for a deleted or unreadable message; that only ends the chain.
   const fetchOrNull = (id: string): Promise<ChatMessage | null> =>
     fetchMessage(id).catch(() => null);
   const known = new Map(alreadyFetched.map((message) => [message.id, message]));
-  const chain = [askedAbout];
-  let current = askedAbout;
-  while (chain.length < REPLY_CHAIN_LIMIT && current.replyToId !== null) {
-    const parent = known.get(current.replyToId) ?? (await fetchOrNull(current.replyToId));
-    if (parent === null || parent.channelId !== askedAbout.channelId) break;
-    chain.unshift(parent);
-    current = parent;
+  const chain: ChatMessage[] = [];
+  let nextId: string | null = askedAboutId;
+  while (chain.length < REPLY_CHAIN_LIMIT && nextId !== null) {
+    const message: ChatMessage | null = known.get(nextId) ?? (await fetchOrNull(nextId));
+    const askedAbout = chain.at(-1);
+    if (
+      message === null ||
+      (askedAbout !== undefined && message.channelId !== askedAbout.channelId)
+    ) {
+      break;
+    }
+    chain.unshift(message);
+    nextId = message.replyToId;
   }
   return chain;
 }
@@ -103,6 +114,32 @@ export function buildConversationContext(input: ConversationInput): string {
     context = render();
   }
   return context;
+}
+
+interface ModelRequestInput {
+  readonly question: ChatMessage;
+  // The latest messages before the question in its channel, as fetched for it.
+  readonly recent: readonly ChatMessage[];
+  readonly fetchMessage: MessageFetcher;
+  readonly names: DisplayNames;
+  // Persona and SASE knowledge.
+  readonly system: string;
+}
+
+/** Everything the model is sent for one question: shared by the bot (#2) and the replay (#11). */
+export async function buildModelRequest(input: ModelRequestInput): Promise<ModelRequest> {
+  const { question, recent, fetchMessage, names, system } = input;
+  const replyChain =
+    question.replyToId === null
+      ? []
+      : await collectReplyChain(question.replyToId, recent, fetchMessage);
+  return {
+    channelId: question.channelId,
+    system,
+    context: buildConversationContext({ question, replyChain, recent, names }),
+    asker: sanitizeChatText(question.authorName),
+    question: sanitizeChatText(readableText(question.text, names)),
+  };
 }
 
 // Private-channel messages must never reach the model, so the chain stops at the first

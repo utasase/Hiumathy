@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { ALL_MODULES, ConfigError, loadConfig } from "../src/core/config.ts";
+import { ALL_MODULES, ConfigError, loadConfig, loadLlmConfig } from "../src/core/config.ts";
 
 function makeValidEnv(
   overrides: Record<string, string | undefined> = {},
@@ -250,5 +250,31 @@ describe("loadConfig", () => {
     expect((thrown as ConfigError).issues).toEqual([
       'ENABLED_MODULES contains unknown module "unknown_feature" (valid: ai, registry, points, announcements, meetings)',
     ]);
+  });
+});
+
+describe("loadLlmConfig", () => {
+  test("reads only the model settings, without the bot's other variables", () => {
+    expect(
+      loadLlmConfig({
+        LLM_BASE_URL: "http://localhost:8080/v1",
+        LLM_MODEL: "test-model",
+        LLM_API_KEY: "sk-test-123",
+      }),
+    ).toEqual({ baseUrl: "http://localhost:8080/v1", model: "test-model", apiKey: "sk-test-123" });
+  });
+
+  test("validates like loadConfig, including the URL", () => {
+    expect(() => loadLlmConfig({})).toThrow(ConfigError);
+    try {
+      loadLlmConfig({ LLM_BASE_URL: "ftp://example.com", LLM_MODEL: " " });
+    } catch (err) {
+      expect((err as ConfigError).issues).toEqual([
+        "LLM_BASE_URL must use one of: http:, https:",
+        "LLM_MODEL is required",
+      ]);
+      return;
+    }
+    throw new Error("expected loadLlmConfig to throw");
   });
 });
