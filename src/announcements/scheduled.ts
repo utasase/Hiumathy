@@ -428,7 +428,7 @@ async function scheduledPostLines(db: Database, guildId: string): Promise<string
     .sort((a, b) => sortKey(a.runAt) - sortKey(b.runAt) || a.draft.id - b.draft.id)
     .map(({ draft, runAt }) => {
       const link = `https://discord.com/channels/${guildId}/${draft.sourceChannelId}/${draft.draftMessageId}`;
-      const when = runAt ? formatChicago(runAt) : "missed – needs approving again";
+      const when = runAt ? formatChicago(runAt) : "missed – cancel it to approve again";
       return `#${draft.id} · ${when} · ${link}`;
     });
 }
