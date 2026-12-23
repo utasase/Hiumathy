@@ -18,9 +18,10 @@ import {
   replyWithApprovalButton,
 } from "./approval.ts";
 import { APPROVAL_BUTTON_PREFIX } from "./builders.ts";
-import { submitDraftCommand } from "./command.ts";
+import { scheduledCommand, submitDraftCommand } from "./command.ts";
 import {
   handleScheduleButton,
+  handleScheduledCommand,
   handleScheduleSubmit,
   postScheduledAnnouncement,
   recoverStuckPosts,
@@ -106,10 +107,18 @@ export const announcementsModule: BotModule = {
           ...scheduling,
           officerRoleId: officersRoleId,
         }).catch(onError("Failed to handle the schedule form"));
+      } else if (interaction.isChatInputCommand()) {
+        void handleScheduledCommand(interaction, {
+          officerRoleId: officersRoleId,
+          actionLogChannelId: config.channels.actionLog,
+          db,
+          logger,
+        }).catch(onError("Failed to handle /scheduled"));
       }
     });
 
     registerGuildCommand(client, logger, submitDraftCommand);
+    registerGuildCommand(client, logger, scheduledCommand);
 
     logger.info("Announcements module registered");
 

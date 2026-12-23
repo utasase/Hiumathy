@@ -5,6 +5,7 @@ import { actionLog } from "./schema.ts";
 
 // Shared by announcements, which writes it, and the data cleanup, which reads it.
 export const ANNOUNCEMENT_APPROVE_ACTION = "announcement.approve";
+export const ANNOUNCEMENT_CANCEL_ACTION = "announcement.cancel";
 
 export interface ActionLogEntry {
   // Who acted: an officer, or the bot's own user ID for scheduled jobs.

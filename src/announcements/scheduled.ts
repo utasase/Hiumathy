@@ -3,8 +3,10 @@ import {
   ButtonBuilder,
   type ButtonInteraction,
   ButtonStyle,
+  type ChatInputCommandInteraction,
   type Client,
   EmbedBuilder,
+  MessageFlags,
   ModalBuilder,
   type ModalSubmitInteraction,
   TextInputBuilder,
@@ -12,9 +14,15 @@ import {
 } from "discord.js";
 import { and, eq, inArray } from "drizzle-orm";
 
-import { ANNOUNCEMENT_APPROVE_ACTION, postAction, recordAction } from "../core/action_logger.ts";
+import {
+  ANNOUNCEMENT_APPROVE_ACTION,
+  ANNOUNCEMENT_CANCEL_ACTION,
+  postAction,
+  recordAction,
+} from "../core/action_logger.ts";
 import type { Database } from "../core/db.ts";
 import { errorType, type Logger } from "../core/logger.ts";
+import { isOfficer, memberRoleIds } from "../core/permissions.ts";
 import {
   findJobs,
   formatChicago,
@@ -25,6 +33,7 @@ import {
 } from "../core/scheduler.ts";
 import { draftedAnnouncements, type JobDetails } from "../core/schema.ts";
 
+import { SCHEDULED_COMMAND_NAME } from "./command.ts";
 import {
   alreadyHandledReply,
   authorizeOfficer,
@@ -49,6 +58,8 @@ export const SCHEDULED_POST_JOB = "announcement.post";
 
 const WHEN_INPUT_ID = "when";
 const TIME_EXAMPLE = "2027-01-15 18:00";
+// Discord refuses longer messages.
+const MAX_REPLY_LENGTH = 2000;
 // About 6 months; it also keeps a scheduled draft well inside the data cleanup's year.
 const MAX_AHEAD_MS = 183 * 24 * 60 * 60_000;
 // The scheduler starts a little after startup recovery, so a post this close to being missed is
@@ -82,6 +93,13 @@ interface PostDetails {
   readonly draftMessageId: string;
   // When the officer approved it: an edit after this means the approved text changed.
   readonly approvedAt: number;
+}
+
+interface ScheduledCommandContext {
+  readonly officerRoleId: string;
+  readonly actionLogChannelId: string;
+  readonly db: Database;
+  readonly logger: Logger;
 }
 
 interface StuckPost {
@@ -316,26 +334,24 @@ export async function postScheduledAnnouncement(
   }
 }
 
+// The drafts with these statuses, each with its scheduled post's job if it has one.
+async function draftsWithJobs(db: Database, statuses: DraftRow["status"][]) {
+  const drafts = await db
+    .select()
+    .from(draftedAnnouncements)
+    .where(inArray(draftedAnnouncements.status, statuses));
+  const keys = drafts.map((draft) => scheduledPostKey(draft.id));
+  const jobs = new Map((await findJobs(db, keys)).map((job) => [job.key, job]));
+  return drafts.map((draft) => ({ draft, job: jobs.get(scheduledPostKey(draft.id)) }));
+}
+
 // Run at startup, before the scheduler starts, so a job still `running` was cut off by the
 // restart. Puts back to pending every scheduled draft whose post will not run, and every draft cut
 // off while its scheduled post was going out.
 export async function recoverStuckPosts(db: Database, now: Date): Promise<StuckPost[]> {
-  const drafts = await db
-    .select()
-    .from(draftedAnnouncements)
-    .where(inArray(draftedAnnouncements.status, ["scheduled", "publishing"]));
-  const jobs = new Map(
-    (
-      await findJobs(
-        db,
-        drafts.map((draft) => scheduledPostKey(draft.id)),
-      )
-    ).map((job) => [job.key, job]),
-  );
-
   const soon = new Date(now.getTime() + RECOVERY_MARGIN_MS);
-  const stuck = drafts.flatMap((draft): StuckPost[] => {
-    const job = jobs.get(scheduledPostKey(draft.id));
+  const posts = await draftsWithJobs(db, ["scheduled", "publishing"]);
+  const stuck = posts.flatMap(({ draft, job }): StuckPost[] => {
     if (draft.status === "scheduled") {
       const willRun = job?.status === "pending" && !isTooLate(job.runAt, soon);
       return willRun ? [] : [{ draft, reason: "missed" }];
@@ -385,6 +401,107 @@ export async function reportStuckPosts(
       postAction(client, actionLogChannelId, { content: STUCK_REPORTS[reason](draft.id) }),
     ]),
   );
+}
+
+// Each line of `/scheduled list`: posts still to go out, soonest first, then any whose job will
+// not run, so none is hidden until startup puts it back to pending.
+async function scheduledPostLines(db: Database, guildId: string): Promise<string[]> {
+  const posts = (await draftsWithJobs(db, ["scheduled"])).map(({ draft, job }) => ({
+    draft,
+    runAt: job?.status === "pending" ? job.runAt : undefined,
+  }));
+  const sortKey = (runAt: Date | undefined): number => runAt?.getTime() ?? Number.POSITIVE_INFINITY;
+  return posts
+    .sort((a, b) => sortKey(a.runAt) - sortKey(b.runAt) || a.draft.id - b.draft.id)
+    .map(({ draft, runAt }) => {
+      const link = `https://discord.com/channels/${guildId}/${draft.sourceChannelId}/${draft.draftMessageId}`;
+      const when = runAt ? formatChicago(runAt) : "missed – cancel it to approve again";
+      return `#${draft.id} · ${when} · ${link}`;
+    });
+}
+
+// The list's lines, then `…and N more.` for the ones that do not fit in one message.
+function fitList(header: string, lines: readonly string[]): string {
+  const shown: string[] = [header];
+  let length = header.length;
+  for (const [index, line] of lines.entries()) {
+    const remaining = lines.length - index - 1;
+    const more = remaining > 0 ? `\n…and ${remaining} more.`.length : 0;
+    if (length + 1 + line.length + more > MAX_REPLY_LENGTH) {
+      shown.push(`…and ${lines.length - index} more.`);
+      return shown.join("\n");
+    }
+    shown.push(line);
+    length += 1 + line.length;
+  }
+  return shown.join("\n");
+}
+
+export async function handleScheduledCommand(
+  interaction: ChatInputCommandInteraction,
+  { officerRoleId, actionLogChannelId, db, logger }: ScheduledCommandContext,
+): Promise<void> {
+  if (interaction.commandName !== SCHEDULED_COMMAND_NAME) return;
+
+  // Defer first: Discord drops the reply if a slow database holds it past three seconds.
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  const { guildId } = interaction;
+  if (!guildId || !isOfficer(memberRoleIds(interaction.member), officerRoleId)) {
+    await interaction.editReply({ content: "Only officers can see or cancel scheduled posts." });
+    return;
+  }
+
+  if (interaction.options.getSubcommand() === "list") {
+    const lines = await scheduledPostLines(db, guildId);
+    await interaction.editReply({
+      content:
+        lines.length === 0
+          ? "No posts are scheduled."
+          : fitList("Scheduled posts (Central time):", lines),
+    });
+    return;
+  }
+
+  const id = interaction.options.getInteger("id", true);
+  // Only a draft still waiting for its post can be cancelled; one being posted is `publishing`.
+  const draft = await db.transaction(async (tx) => {
+    const [cancelled] = await tx
+      .update(draftedAnnouncements)
+      .set({ status: "pending" })
+      .where(and(eq(draftedAnnouncements.id, id), eq(draftedAnnouncements.status, "scheduled")))
+      .returning();
+    if (!cancelled) return undefined;
+    await unschedule(tx, scheduledPostKey(cancelled.id));
+    await recordAction(tx, {
+      actorId: interaction.user.id,
+      action: ANNOUNCEMENT_CANCEL_ACTION,
+      targetId: String(cancelled.id),
+    });
+    return cancelled;
+  });
+
+  if (!draft) {
+    await interaction.editReply({ content: `No scheduled post has ID #${id}.` });
+    return;
+  }
+
+  await settleFollowUps(logger, "Cancelled a scheduled post, but a follow-up step failed", [
+    postAction(interaction.client, actionLogChannelId, {
+      embeds: [
+        new EmbedBuilder()
+          .setColor(0xe74c3c)
+          .setTitle("🚫 Scheduled Announcement Cancelled")
+          .setDescription(
+            `<@${interaction.user.id}> cancelled scheduled post #${draft.id} by <@${draft.authorId}>.`,
+          )
+          .setTimestamp(),
+      ],
+    }),
+    restorePendingPrompt(interaction.client, draft),
+  ]);
+
+  await interaction.editReply({ content: `Cancelled scheduled post #${draft.id}.` });
 }
 
 // #endregion
