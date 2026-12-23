@@ -7,11 +7,14 @@ import type { Database } from "../core/db.ts";
 
 import { EmailSendError, sendEmail } from "./email_sender.ts";
 import { importHashKey } from "./keyed_hash.ts";
-import { hashMemberId, isPaidEmailHash } from "./paid_members.ts";
-import { issueCode } from "./verification.ts";
+import { findLink, linkAccount } from "./links.ts";
+import { hashMemberId, isPaidEmailHash, paidMemberFirstName } from "./paid_members.ts";
+import { checkCode, issueCode } from "./verification.ts";
 
 export interface RegisterSettings {
   readonly hashKey: string;
+  // The paid-member sheet's school year, whose names become nicknames.
+  readonly schoolYear: string;
   readonly email: EmailConfig;
   // How to reach SASE, for the email to someone not on the paid list.
   readonly contact: string;
@@ -19,9 +22,22 @@ export interface RegisterSettings {
 
 // What happened at a step of /register.
 export type RegisterOutcome =
-  | { readonly kind: "invalid_email" | "code_sent" | "not_on_paid_list" | "email_failed" }
+  | {
+      readonly kind:
+        | "invalid_email"
+        | "already_linked"
+        | "code_sent"
+        | "not_on_paid_list"
+        | "email_failed"
+        | "code_expired"
+        | "too_many_wrong_codes"
+        | "no_code";
+    }
   // Which limit refused its first send of the day, so officers hear of each once; null after.
-  | { readonly kind: "code_limit"; readonly firstRefusal: "account" | "address" | null };
+  | { readonly kind: "code_limit"; readonly firstRefusal: "account" | "address" | null }
+  | { readonly kind: "wrong_code"; readonly triesLeft: number }
+  | { readonly kind: "linked"; readonly firstName: string | null }
+  | { readonly kind: "duplicate"; readonly linkedTo: string };
 
 type OutcomeKind = RegisterOutcome["kind"];
 type OutcomeOf<K extends OutcomeKind> = Extract<RegisterOutcome, { kind: K }>;
@@ -55,6 +71,9 @@ const OUTCOMES: { readonly [K in OutcomeKind]: OutcomeInfo<K> } = {
       buttons: ["start", "help"],
     }),
   },
+  already_linked: {
+    reply: () => ({ content: "You're already registered as a SASE paid member." }),
+  },
   code_limit: {
     reply: () => ({
       content:
@@ -82,6 +101,43 @@ const OUTCOMES: { readonly [K in OutcomeKind]: OutcomeInfo<K> } = {
       buttons: ["help"],
     }),
     log: "Couldn't send a /register email",
+  },
+  linked: {
+    reply: () => ({ content: "You're registered! You now have the SASE paid-member role." }),
+  },
+  wrong_code: {
+    reply: ({ triesLeft }) => ({
+      content: `That code isn't right, ${triesLeft === 1 ? "1 try" : `${triesLeft} tries`} left.`,
+      buttons: ["code", "help"],
+    }),
+  },
+  code_expired: {
+    reply: () => ({
+      content: "That code expired. Run /register to get a new one.",
+      buttons: ["help"],
+    }),
+  },
+  too_many_wrong_codes: {
+    reply: () => ({
+      content:
+        "Too many wrong codes. Run /register to get a new code, or press Get help to reach an officer.",
+      buttons: ["help"],
+    }),
+    action: () => "registry.too_many_codes",
+    notice: (userId) => `<@${userId}> entered 5 wrong /register codes.`,
+  },
+  no_code: {
+    reply: () => ({ content: "There's no code waiting for you. Run /register to get one." }),
+  },
+  duplicate: {
+    reply: () => ({
+      content:
+        "That email is already registered to another Discord account. An officer has been told.",
+      buttons: ["help"],
+    }),
+    action: () => "registry.duplicate",
+    notice: (userId, { linkedTo }) =>
+      `<@${userId}> verified an email already registered to <@${linkedTo}>.`,
   },
 };
 
@@ -123,6 +179,20 @@ async function settle<K extends OutcomeKind>(
   return outcome;
 }
 
+type Membership =
+  | { readonly status: "not_linked" }
+  | { readonly status: "active" | "lapsed"; readonly linkedAt: Date };
+
+// A linked account is active only while its email is on the paid list for today.
+async function membershipOf(db: Database, discordUserId: string, now: Date): Promise<Membership> {
+  const link = await findLink(db, discordUserId);
+  if (!link) {
+    return { status: "not_linked" };
+  }
+  const active = await isPaidEmailHash(db, link.emailHash, now);
+  return { status: active ? "active" : "lapsed", linkedAt: link.linkedAt };
+}
+
 function codeEmail(code: string) {
   return {
     subject: "Your SASE registration code",
@@ -151,6 +221,10 @@ async function sendRegistrationEmail(
   email: string,
   now: Date,
 ): Promise<RegisterOutcome> {
+  // A lapsed member may verify again, replacing their old link.
+  if ((await membershipOf(db, discordUserId, now)).status === "active") {
+    return { kind: "already_linked" };
+  }
   if (!isEmailAddress(email)) {
     return { kind: "invalid_email" };
   }
@@ -183,5 +257,47 @@ export async function startRegistration(
 ): Promise<RegisterOutcome> {
   const email = typedEmail.trim().toLowerCase();
   const outcome = await sendRegistrationEmail(db, settings, discordUserId, email, now);
+  return settle(db, discordUserId, outcome);
+}
+
+async function linkWithCode(
+  db: Database,
+  settings: RegisterSettings,
+  discordUserId: string,
+  code: string,
+  now: Date,
+): Promise<RegisterOutcome> {
+  const key = await importHashKey(settings.hashKey);
+  const check = await checkCode(db, key, discordUserId, code, now);
+  switch (check.result) {
+    case "wrong":
+      return { kind: "wrong_code", triesLeft: check.triesLeft };
+    case "expired":
+      return { kind: "code_expired" };
+    case "none":
+      return { kind: "no_code" };
+    case "too_many":
+      return { kind: "too_many_wrong_codes" };
+    case "correct":
+      break;
+  }
+  const linked = await linkAccount(db, discordUserId, check.emailHash, now);
+  if (linked.status === "duplicate") {
+    return { kind: "duplicate", linkedTo: linked.linkedTo };
+  }
+  const firstName = await paidMemberFirstName(db, check.emailHash, settings.schoolYear);
+  return { kind: "linked", firstName };
+}
+
+// The code typed into the form is used here and then dropped. The nickname is the first name on
+// the paid list, so nothing the member typed is kept between the two forms.
+export async function finishRegistration(
+  db: Database,
+  settings: RegisterSettings,
+  discordUserId: string,
+  typedCode: string,
+  now: Date,
+): Promise<RegisterOutcome> {
+  const outcome = await linkWithCode(db, settings, discordUserId, typedCode.trim(), now);
   return settle(db, discordUserId, outcome);
 }
