@@ -9,8 +9,10 @@ import type { BotContext, ModuleSetup } from "./module.ts";
 import { chicagoDate, nextChicagoTime, schedule } from "./scheduler.ts";
 import {
   actionLog,
+  codeEmailsToAddress,
   draftedAnnouncements,
   paidMembers,
+  registrationDays,
   registryLinks,
   verificationCodes,
 } from "./schema.ts";
@@ -25,6 +27,8 @@ export interface DeletedCounts {
   readonly unpublishedDrafts: number;
   readonly paidMemberRows: number;
   readonly expiredCodes: number;
+  readonly registrationDays: number;
+  readonly addressDays: number;
   readonly registryLinks: number;
 }
 
@@ -111,6 +115,15 @@ export async function deleteExpiredData(
       .delete(verificationCodes)
       .where(lte(verificationCodes.expiresAt, now))
       .returning({ discordUserId: verificationCodes.discordUserId });
+    // The daily code limit and help requests only look at today.
+    const days = await tx
+      .delete(registrationDays)
+      .where(lt(registrationDays.day, chicagoDate(now)))
+      .returning({ discordUserId: registrationDays.discordUserId });
+    const addressDays = await tx
+      .delete(codeEmailsToAddress)
+      .where(lt(codeEmailsToAddress.day, chicagoDate(now)))
+      .returning({ emailHash: codeEmailsToAddress.emailHash });
     // After the paid-member delete: lists are kept until a year after their school year ends,
     // so a link with no row left lapsed a year or more ago.
     const paidEmails = tx
@@ -128,6 +141,8 @@ export async function deleteExpiredData(
       unpublishedDrafts: unpublished.length,
       paidMemberRows: members.length,
       expiredCodes: codes.length,
+      registrationDays: days.length,
+      addressDays: addressDays.length,
       registryLinks: links.length,
     };
   });
@@ -140,6 +155,8 @@ function summarize(deleted: DeletedCounts): string {
     `${count(deleted.unpublishedDrafts, "unpublished announcement draft", "unpublished announcement drafts")} older than 1 month`,
     `${count(deleted.paidMemberRows, "paid-member row", "paid-member rows")} from before last school year`,
     count(deleted.expiredCodes, "expired one-time code", "expired one-time codes"),
+    `${count(deleted.registrationDays, "registration day", "registration days")} from before today`,
+    `${count(deleted.addressDays, "code email count per address", "code email counts per address")} from before today`,
     `${count(deleted.registryLinks, "registry link", "registry links")} with no paid-member row left`,
   ];
   const last = parts.pop();
