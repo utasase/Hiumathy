@@ -38,6 +38,9 @@ function mockModuleRegistrationDatabase() {
       if (property === "update") {
         return () => ({ set: () => ({ where: async () => [] }) });
       }
+      if (property === "select") {
+        return () => ({ from: () => ({ where: async () => [] }) });
+      }
       if (property === "insert") {
         return () => ({
           values: () => ({ onConflictDoNothing: () => ({ returning: async () => [] }) }),
