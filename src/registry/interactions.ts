@@ -1,16 +1,20 @@
-// What the registry's Discord handlers share: private replies with buttons, error handling and
-// officer notices. Every button customId ends with the Discord user it was made for, so buttons
-// work after a restart.
+// What the registry's Discord handlers share: private replies with buttons, error handling,
+// officer notices and member lookups. Every button customId ends with the Discord user it was
+// made for, so buttons work after a restart.
 
 import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  DiscordAPIError,
+  type GuildMember,
   MessageFlags,
+  RESTJSONErrorCodes,
   type RepliableInteraction,
 } from "discord.js";
 
 import { postAction } from "../core/action_logger.ts";
+import type { Database } from "../core/db.ts";
 import { errorType, type Logger } from "../core/logger.ts";
 
 import type { Reply, ReplyButton } from "./register.ts";
@@ -18,6 +22,14 @@ import type { Reply, ReplyButton } from "./register.ts";
 export const START_BUTTON_PREFIX = "registry:start:";
 export const CODE_BUTTON_PREFIX = "registry:code:";
 export const HELP_BUTTON_PREFIX = "registry:help:";
+
+// What every registry command needs.
+export interface RegistryContext {
+  readonly db: Database;
+  readonly logger: Logger;
+  readonly paidMemberRoleId: string;
+  readonly actionLogChannelId: string;
+}
 
 export type Handler<I, C> = (interaction: I, context: C) => Promise<void>;
 
@@ -74,7 +86,7 @@ export function safely<I extends RepliableInteraction, C extends { readonly logg
 // A failed post is only logged: what it reports has already happened.
 export async function notifyOfficers(
   interaction: RepliableInteraction,
-  context: { readonly logger: Logger; readonly actionLogChannelId: string },
+  context: RegistryContext,
   content: string,
 ): Promise<void> {
   try {
@@ -83,5 +95,21 @@ export async function notifyOfficers(
     context.logger.error("Couldn't post a registry notice to the action log", {
       error: errorType(err),
     });
+  }
+}
+
+// Undefined only when the user isn't in the server; any other failure, such as a rate limit, is
+// thrown.
+export async function fetchMember(
+  interaction: RepliableInteraction,
+  userId: string,
+): Promise<GuildMember | undefined> {
+  try {
+    return await interaction.guild?.members.fetch(userId);
+  } catch (err) {
+    if (err instanceof DiscordAPIError && err.code === RESTJSONErrorCodes.UnknownMember) {
+      return undefined;
+    }
+    throw err;
   }
 }
