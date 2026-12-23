@@ -777,6 +777,40 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
     );
   });
 
+  test("/scheduled list shows a scheduled post whose job will not run as missed", async () => {
+    const missed = await setup();
+    const waiting = await setup();
+    await missed.schedulePost(minutesAhead(5).text);
+    const at20 = minutesAhead(20);
+    await waiting.schedulePost(at20.text);
+    const missedId = (await missed.row())?.id;
+    await database.db
+      .update(schema.scheduledJobs)
+      .set({ status: "missed" })
+      .where(eq(schema.scheduledJobs.key, `announcement:${missedId}`));
+
+    // Marked missed while the bot runs, so no restart has put it back yet: ask without restarting.
+    const replied = Promise.withResolvers<string>();
+    await handleScheduledCommand(
+      {
+        commandName: "scheduled",
+        guildId: GUILD,
+        member: { roles: [OFFICER_ROLE] },
+        options: { getSubcommand: () => "list" },
+        deferReply: async () => {},
+        editReply: async (options: { content: string }) => replied.resolve(options.content),
+      } as unknown as ChatInputCommandInteraction,
+      { officerRoleId: OFFICER_ROLE, actionLogChannelId: LOG_CHANNEL, db: database.db, logger },
+    );
+    expect(await replied.promise).toBe(
+      [
+        "Scheduled posts (Central time):",
+        `#${(await waiting.row())?.id} · ${at20.text} · https://discord.com/channels/${GUILD}/${SCREENING_CHANNEL}/${waiting.draftId}`,
+        `#${missedId} · missed – needs approving again · https://discord.com/channels/${GUILD}/${SCREENING_CHANNEL}/${missed.draftId}`,
+      ].join("\n"),
+    );
+  });
+
   test("/scheduled list says so when nothing is scheduled", async () => {
     const { slash } = await setup();
     expect(await slash("list")).toBe("No posts are scheduled.");

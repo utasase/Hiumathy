@@ -405,8 +405,8 @@ export async function reportStuckPosts(
   );
 }
 
-// Each line of `/scheduled list`, soonest first. A scheduled draft always has a pending job;
-// startup puts back any that do not.
+// Each line of `/scheduled list`: posts still to go out, soonest first, then any whose job will
+// not run, so none is hidden until startup puts it back to pending.
 async function scheduledPostLines(db: Database, guildId: string): Promise<string[]> {
   const drafts = await db
     .select()
@@ -422,15 +422,14 @@ async function scheduledPostLines(db: Database, guildId: string): Promise<string
       .filter((job) => job.status === "pending")
       .map((job) => [job.key, job.runAt]),
   );
-  return drafts
-    .flatMap((draft) => {
-      const runAt = runAts.get(scheduledPostKey(draft.id));
-      return runAt ? [{ draft, runAt }] : [];
-    })
-    .sort((a, b) => a.runAt.getTime() - b.runAt.getTime() || a.draft.id - b.draft.id)
+  const posts = drafts.map((draft) => ({ draft, runAt: runAts.get(scheduledPostKey(draft.id)) }));
+  const sortKey = (runAt: Date | undefined): number => runAt?.getTime() ?? Number.POSITIVE_INFINITY;
+  return posts
+    .sort((a, b) => sortKey(a.runAt) - sortKey(b.runAt) || a.draft.id - b.draft.id)
     .map(({ draft, runAt }) => {
       const link = `https://discord.com/channels/${guildId}/${draft.sourceChannelId}/${draft.draftMessageId}`;
-      return `#${draft.id} · ${formatChicago(runAt)} · ${link}`;
+      const when = runAt ? formatChicago(runAt) : "missed – needs approving again";
+      return `#${draft.id} · ${when} · ${link}`;
     });
 }
 
