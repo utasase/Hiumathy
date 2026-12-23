@@ -8,7 +8,7 @@ import { registerEnabledModules } from "../src/core/bot.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { runMigrations } from "../src/core/db.ts";
 import { createLogger } from "../src/core/logger.ts";
-import { formatChicago, type HandlersByKind, runDueJobs } from "../src/core/scheduler.ts";
+import { formatChicago, type HandlersByKind, runDueJobs, schedule } from "../src/core/scheduler.ts";
 import * as schema from "../src/core/schema.ts";
 
 import { announcementsModule } from "../src/announcements/index.ts";
@@ -24,6 +24,7 @@ const GUILD = "100000000000000009";
 const AUTHOR = "100000000000000020";
 const APPROVER = "100000000000000040";
 const BOT_REPLY = "100000000000000012";
+const OTHER_CHANNEL = "100000000000000011";
 const BOT = { id: "100000000000000099", username: "Hiumathy" };
 const MINUTE = 60_000;
 const GUILD_ROLES = [
@@ -53,6 +54,9 @@ function minutesAhead(minutes: number): { text: string; runAt: Date } {
   const runAt = new Date(Math.floor((Date.now() + (minutes + 1) * MINUTE) / MINUTE) * MINUTE);
   return { text: formatChicago(runAt), runAt };
 }
+
+// What a ready client looks like to the command registration, which then logs and skips.
+const notInAGuild = { guilds: { cache: { first: () => undefined } } };
 
 const notAButton = {
   isMessageContextMenuCommand: () => false,
@@ -97,6 +101,24 @@ describe("scheduling without the database", () => {
     await done;
     expect(interaction.reply).toHaveBeenCalledWith(
       expect.objectContaining({ content: "Pick a time in the future." }),
+    );
+  });
+
+  test("a time skipped by daylight saving is refused with its reason", async () => {
+    const { interaction, done } = submit("2027-03-14 02:30");
+    await done;
+    expect(interaction.reply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: "That time doesn't exist in Central time because of the daylight-saving change.",
+      }),
+    );
+  });
+
+  test("a time more than 6 months ahead is refused", async () => {
+    const { interaction, done } = submit(minutesAhead(184 * 24 * 60).text);
+    await done;
+    expect(interaction.reply).toHaveBeenCalledWith(
+      expect.objectContaining({ content: "Pick a time within the next 6 months." }),
     );
   });
 
@@ -162,11 +184,27 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
       isSendable: () => true,
       send: mock(async (_options: unknown) => announcement),
     };
-    const logChannel = { id: LOG_CHANNEL, isSendable: () => true, send: mock(async () => ({})) };
+    const logChannel = {
+      id: LOG_CHANNEL,
+      isSendable: () => true,
+      send: mock(async (_options: unknown) => ({})),
+    };
+    const earlierPost = {
+      id: "100000000000000031",
+      url: `https://discord.com/channels/${GUILD}/${OTHER_CHANNEL}/100000000000000031`,
+      edit: mock(async (_options: unknown) => earlierPost),
+    };
+    const other = {
+      id: OTHER_CHANNEL,
+      isSendable: () => true,
+      send: mock(async (_options: unknown) => earlierPost),
+      messages: { fetch: async () => earlierPost },
+    };
     const channels: Record<string, unknown> = {
       [SCREENING_CHANNEL]: screening,
       [BULLETIN_CHANNEL]: bulletin,
       [LOG_CHANNEL]: logChannel,
+      [OTHER_CHANNEL]: other,
     };
     const fetchChannel = async (id: string) => channels[id] ?? null;
 
@@ -243,10 +281,25 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
         channelId: LOG_CHANNEL,
       });
 
+    // Resolves with what is first sent through `fake` once the bot is ready.
+    function nextCall(fake: {
+      mockImplementationOnce(fn: (options: unknown) => unknown): unknown;
+    }) {
+      const called = Promise.withResolvers<unknown>();
+      fake.mockImplementationOnce(async (options: unknown) => {
+        called.resolve(options);
+        return botReply;
+      });
+      return called.promise;
+    }
+
     return {
       draftId,
       draft,
       bulletin,
+      other,
+      earlierPost,
+      nextCall,
       logChannel,
       botReply,
       startBot,
@@ -291,11 +344,12 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
   });
 
   test("scheduling is logged as the approval and posted to the action log", async () => {
-    const { logChannel, schedulePost, approvals, jobs } = await setup();
+    const { logChannel, schedulePost, row, approvals, jobs } = await setup();
     const { text, runAt } = minutesAhead(5);
 
     await schedulePost(text);
 
+    expect((await row())?.status).toBe("scheduled");
     expect(await approvals()).toEqual([{ actorId: APPROVER, action: "announcement.approve" }]);
     expect(await jobs()).toEqual([{ kind: "announcement.post", runAt, status: "pending" }]);
     expect(logChannel.send).toHaveBeenCalledTimes(1);
@@ -396,5 +450,122 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
         },
       ],
     });
+  });
+
+  test("a draft published earlier and then edited can be scheduled, and updates its post", async () => {
+    const { draftId, bulletin, other, earlierPost, startBot, schedulePost, row, run } =
+      await setup();
+    await database.db
+      .update(schema.draftedAnnouncements)
+      .set({ announcementMessageId: earlierPost.id, targetChannelId: OTHER_CHANNEL })
+      .where(eq(schema.draftedAnnouncements.draftMessageId, draftId));
+    const { text, runAt } = minutesAhead(5);
+
+    expect(await schedulePost(text)).toBe(
+      `Announcement scheduled for ${text} Central time in <#${OTHER_CHANNEL}>.`,
+    );
+    const { jobHandlers } = await startBot();
+    await run(jobHandlers, runAt);
+
+    expect(earlierPost.edit).toHaveBeenCalledWith(
+      expect.objectContaining({ content: `<@&${MEMBER_ROLE}> Meeting today` }),
+    );
+    expect(other.send).not.toHaveBeenCalled();
+    expect(bulletin.send).not.toHaveBeenCalled();
+    expect(await row()).toMatchObject({ status: "published", targetChannelId: OTHER_CHANNEL });
+  });
+
+  const approveButtonOf = (options: unknown): string => {
+    const [actionRow] = (options as { components: { toJSON(): unknown }[] }).components;
+    const json = actionRow?.toJSON() as { components: { custom_id: string }[] };
+    return json.components[0]?.custom_id ?? "";
+  };
+
+  // Moves the scheduled post back in time, as if the bot had been off since before it was due.
+  async function dueMinutesAgo(minutes: number, status?: "missed") {
+    await database.db
+      .update(schema.scheduledJobs)
+      .set({ runAt: new Date(Date.now() - minutes * MINUTE), ...(status ? { status } : {}) });
+  }
+
+  test.each([
+    ["is still waiting, 20 minutes late", undefined],
+    ["was already marked missed", "missed" as const],
+  ])(
+    "a post missed while the bot was offline needs approving again (job %s)",
+    async (_label, status) => {
+      const {
+        draftId,
+        bulletin,
+        logChannel,
+        botReply,
+        nextCall,
+        startBot,
+        schedulePost,
+        row,
+        jobs,
+        run,
+      } = await setup();
+      await schedulePost(minutesAhead(5).text);
+      const id = (await row())?.id;
+      await dueMinutesAgo(20, status);
+
+      const { client, jobHandlers } = await startBot();
+      const prompt = nextCall(botReply.edit);
+      const logged = nextCall(logChannel.send);
+      client.emit("clientReady", notInAGuild);
+
+      expect(approveButtonOf(await prompt)).toBe(`announcement:approve:${draftId}`);
+      expect(await logged).toEqual({
+        content: `Scheduled post #${id} was missed while the bot was offline; it needs approving again.`,
+        allowedMentions: { parse: [] },
+      });
+      expect((await row())?.status).toBe("pending");
+      expect((await jobs()).filter((job) => job.status === "pending")).toEqual([]);
+      await run(jobHandlers, new Date());
+      expect(bulletin.send).not.toHaveBeenCalled();
+    },
+  );
+
+  test("a post due a few minutes ago at startup still goes out", async () => {
+    const { bulletin, startBot, schedulePost, row, run } = await setup();
+    await schedulePost(minutesAhead(5).text);
+    await dueMinutesAgo(5);
+
+    const { client, jobHandlers } = await startBot();
+    client.emit("clientReady", notInAGuild);
+    await run(jobHandlers, new Date());
+
+    expect(bulletin.send).toHaveBeenCalledTimes(1);
+    expect((await row())?.status).toBe("published");
+  });
+
+  test("a scheduled post interrupted while posting gets its Approve button back", async () => {
+    const { draftId, logChannel, botReply, nextCall, startBot, row } = await setup();
+    const [draftRow] = await database.db
+      .update(schema.draftedAnnouncements)
+      .set({ status: "publishing" })
+      .where(eq(schema.draftedAnnouncements.draftMessageId, draftId))
+      .returning();
+    await schedule(database.db, {
+      kind: "announcement.post",
+      key: `announcement:${draftRow?.id}`,
+      runAt: new Date(Date.now() - MINUTE),
+    });
+    await database.db.update(schema.scheduledJobs).set({ status: "running" });
+
+    const { client } = await startBot();
+    const prompt = nextCall(botReply.edit);
+    const logged = nextCall(logChannel.send);
+    client.emit("clientReady", notInAGuild);
+
+    expect(approveButtonOf(await prompt)).toBe(`announcement:approve:${draftId}`);
+    expect(await logged).toEqual({
+      content:
+        `Scheduled post #${draftRow?.id} was interrupted while posting; ` +
+        "check whether it went out before approving it again.",
+      allowedMentions: { parse: [] },
+    });
+    expect((await row())?.status).toBe("pending");
   });
 });

@@ -6,7 +6,9 @@ import { type DatabaseHandle, openDatabase, runMigrations } from "../src/core/db
 import { createLogger } from "../src/core/logger.ts";
 import {
   failInterruptedJobs,
+  findJobs,
   formatChicago,
+  isTooLate,
   type Job,
   type JobHandler,
   nextChicagoTime,
@@ -700,7 +702,7 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
   test("unschedule removes a job that has not run, so its key can be used again", async () => {
     await schedule(database.db, { kind: "announcement", runAt: MONDAY_9AM, key: "announcement:9" });
 
-    await unschedule(database.db, "announcement:9");
+    expect(await unschedule(database.db, "announcement:9")).toBe(true);
     const again = await schedule(database.db, {
       kind: "announcement",
       runAt: minutesAfter(MONDAY_9AM, 30),
@@ -717,9 +719,33 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
     await schedule(database.db, { kind: "announcement", runAt: MONDAY_9AM, key: "announcement:8" });
     await database.db.update(scheduledJobs).set({ status: "running" });
 
-    await unschedule(database.db, "announcement:8");
+    expect(await unschedule(database.db, "announcement:8")).toBe(false);
 
     expect((await storedJobs()).map((job) => job.status)).toEqual(["running"]);
+  });
+
+  test("findJobs gives the status and time of each job with one of the keys", async () => {
+    await schedule(database.db, { kind: "announcement", runAt: MONDAY_9AM, key: "announcement:1" });
+    await schedule(database.db, { kind: "announcement", runAt: MONDAY_9AM, key: "announcement:2" });
+    await database.db
+      .update(scheduledJobs)
+      .set({ status: "missed" })
+      .where(sql`${scheduledJobs.key} = 'announcement:2'`);
+
+    const found = await findJobs(database.db, ["announcement:2", "announcement:1", "nope"]);
+
+    expect(found.sort((a, b) => a.key.localeCompare(b.key))).toEqual([
+      { key: "announcement:1", status: "pending", runAt: MONDAY_9AM },
+      { key: "announcement:2", status: "missed", runAt: MONDAY_9AM },
+    ]);
+    expect(await findJobs(database.db, [])).toEqual([]);
+  });
+});
+
+describe("isTooLate", () => {
+  test("a job 15 minutes late is too late to run, and one a millisecond less is not", () => {
+    expect(isTooLate(MONDAY_9AM, minutesAfter(MONDAY_9AM, 15))).toBe(true);
+    expect(isTooLate(new Date(MONDAY_9AM.getTime() + 1), minutesAfter(MONDAY_9AM, 15))).toBe(false);
   });
 });
 
@@ -754,17 +780,21 @@ describe("nextChicagoTime", () => {
 
 describe("parseChicagoDateTime", () => {
   test("reads a winter time as Central Standard Time", () => {
-    expect(parseChicagoDateTime("2027-01-15 18:00")).toEqual(new Date("2027-01-16T00:00:00.000Z"));
+    expect(parseChicagoDateTime("2027-01-15 18:00")).toEqual({
+      instant: new Date("2027-01-16T00:00:00.000Z"),
+    });
   });
 
   test("reads a summer time as Central Daylight Time", () => {
-    expect(parseChicagoDateTime("2027-07-04 09:30")).toEqual(new Date("2027-07-04T14:30:00.000Z"));
+    expect(parseChicagoDateTime("2027-07-04 09:30")).toEqual({
+      instant: new Date("2027-07-04T14:30:00.000Z"),
+    });
   });
 
   test("allows spaces around the text", () => {
-    expect(parseChicagoDateTime(" 2027-01-15 18:00 ")).toEqual(
-      new Date("2027-01-16T00:00:00.000Z"),
-    );
+    expect(parseChicagoDateTime(" 2027-01-15 18:00 ")).toEqual({
+      instant: new Date("2027-01-16T00:00:00.000Z"),
+    });
   });
 
   test.each([
@@ -773,11 +803,14 @@ describe("parseChicagoDateTime", () => {
     "2027-02-30 10:00",
     "2027-01-15 24:00",
     "2027-01-15 18:60",
-    // Clocks spring forward from 2:00 to 3:00 that night, so 2:30 never happens.
-    "2027-03-14 02:30",
     "",
   ])("refuses %p", (text) => {
-    expect(parseChicagoDateTime(text)).toBeUndefined();
+    expect(parseChicagoDateTime(text)).toEqual({ error: "invalid" });
+  });
+
+  test("says when a time is skipped by the spring-forward change", () => {
+    // Clocks spring forward from 2:00 to 3:00 that night, so 2:30 never happens.
+    expect(parseChicagoDateTime("2027-03-14 02:30")).toEqual({ error: "skipped" });
   });
 });
 

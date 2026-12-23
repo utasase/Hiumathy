@@ -6,7 +6,6 @@ import type { BotModule } from "../core/module.ts";
 import { draftedAnnouncements } from "../core/schema.ts";
 
 import {
-  APPROVAL_BUTTON_PREFIX,
   CANCEL_BUTTON_PREFIX,
   CHANNEL_SELECT_PREFIX,
   CONFIRM_BUTTON_PREFIX,
@@ -17,14 +16,17 @@ import {
   handleDraftEdited,
   handleSubmitDraftCommand,
   replyWithApprovalButton,
-  SCHEDULE_BUTTON_PREFIX,
-  SCHEDULE_MODAL_PREFIX,
 } from "./approval.ts";
 import { submitDraftCommand } from "./command.ts";
+import { APPROVAL_BUTTON_PREFIX } from "./drafts.ts";
 import {
   handleScheduleButton,
   handleScheduleSubmit,
   postScheduledAnnouncement,
+  recoverStuckPosts,
+  reportStuckPosts,
+  SCHEDULE_BUTTON_PREFIX,
+  SCHEDULE_MODAL_PREFIX,
   SCHEDULED_POST_JOB,
 } from "./scheduled.ts";
 
@@ -33,6 +35,13 @@ const MIN_DRAFT_LENGTH: number = 200;
 export const announcementsModule: BotModule = {
   name: "announcements",
   register: async ({ client, config, logger, db }) => {
+    // Before the reset below, which would hide a scheduled post cut off while it was going out.
+    const stuck = await recoverStuckPosts(db, new Date());
+    if (stuck.length > 0) {
+      client.once(Events.ClientReady, () => {
+        void reportStuckPosts(client, stuck, config.channels.actionLog, logger);
+      });
+    }
     await db
       .update(draftedAnnouncements)
       .set({ status: "pending" })
@@ -106,8 +115,8 @@ export const announcementsModule: BotModule = {
 
     return {
       jobs: {
-        [SCHEDULED_POST_JOB]: (job) =>
-          postScheduledAnnouncement(job.details, { ...scheduling, client }),
+        [SCHEDULED_POST_JOB]: (job, signal) =>
+          postScheduledAnnouncement(job.details, signal, { ...scheduling, client }),
       },
       buttons: {
         [APPROVAL_BUTTON_PREFIX]: (interaction) =>

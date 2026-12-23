@@ -1,0 +1,1 @@
+ALTER TYPE "public"."draft_status" ADD VALUE 'scheduled' BEFORE 'publishing';

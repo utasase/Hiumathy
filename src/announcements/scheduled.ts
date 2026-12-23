@@ -1,50 +1,63 @@
 import {
   ActionRowBuilder,
+  ButtonBuilder,
   type ButtonInteraction,
+  ButtonStyle,
   type Client,
   EmbedBuilder,
   ModalBuilder,
   type ModalSubmitInteraction,
-  type SendableChannels,
   TextInputBuilder,
   TextInputStyle,
 } from "discord.js";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 
 import { ANNOUNCEMENT_APPROVE_ACTION, postAction, recordAction } from "../core/action_logger.ts";
 import type { Database } from "../core/db.ts";
 import { errorType, type Logger } from "../core/logger.ts";
-import { isCredited } from "../core/permissions.ts";
-import { formatChicago, parseChicagoDateTime, schedule, unschedule } from "../core/scheduler.ts";
+import {
+  findJobs,
+  formatChicago,
+  isTooLate,
+  parseChicagoDateTime,
+  schedule,
+  unschedule,
+} from "../core/scheduler.ts";
 import { draftedAnnouncements, type JobDetails } from "../core/schema.ts";
 
 import {
+  alreadyHandledReply,
   authorizeOfficer,
-  buildApprovalRow,
-  buildPublishedLogEmbed,
   buildStatusEmbed,
   byDraft,
+  type DraftRow,
   lastApproverId,
   MESSAGES,
-  prepareAnnouncement,
+  PostedButNotSavedError,
+  publishDraft,
   replyEphemeral,
-  SCHEDULE_BUTTON_PREFIX,
-  SCHEDULE_MODAL_PREFIX,
-  scheduledPostKey,
-} from "./approval.ts";
+  restorePendingPrompt,
+  reviewDraft,
+  settleFollowUps,
+} from "./drafts.ts";
 
+// #region Constants
+
+export const SCHEDULE_BUTTON_PREFIX = "announcement:schedule:";
+export const SCHEDULE_MODAL_PREFIX = "announcement:schedule-at:";
 export const SCHEDULED_POST_JOB = "announcement.post";
 
 const WHEN_INPUT_ID = "when";
 const TIME_EXAMPLE = "2027-01-15 18:00";
+// About 6 months; it also keeps a scheduled draft well inside the data cleanup's year.
+const MAX_AHEAD_MS = 183 * 24 * 60 * 60_000;
 
-// A scheduled draft is approved (`published`) but has no announcement message yet.
-const isScheduled = (draftMessageId: string) =>
-  and(
-    byDraft(draftMessageId),
-    eq(draftedAnnouncements.status, "published"),
-    isNull(draftedAnnouncements.announcementMessageId),
-  );
+// One scheduled post per draft at a time, so a restart can never add it twice.
+export const scheduledPostKey = (draftRowId: number): string => `announcement:${draftRowId}`;
+
+// #endregion
+
+// #region Types
 
 export interface ScheduleContext {
   readonly officerRoleId: string;
@@ -61,6 +74,57 @@ export interface ScheduledPostContext {
   readonly db: Database;
   readonly logger: Logger;
 }
+
+interface PostDetails {
+  readonly draftMessageId: string;
+  // When the officer approved it: an edit after this means the approved text changed.
+  readonly approvedAt: number;
+}
+
+export interface StuckPost {
+  readonly draft: DraftRow;
+  readonly reason: "missed" | "interrupted";
+}
+
+// #endregion
+
+// #region Helpers
+
+export function parsePostDetails(details: JobDetails): PostDetails | undefined {
+  const { draftMessageId, approvedAt } = details;
+  return typeof draftMessageId === "string" && typeof approvedAt === "number"
+    ? { draftMessageId, approvedAt }
+    : undefined;
+}
+
+function timeProblem(text: string, now: number): Date | string {
+  const parsed = parseChicagoDateTime(text);
+  if ("error" in parsed) {
+    return parsed.error === "skipped"
+      ? "That time doesn't exist in Central time because of the daylight-saving change."
+      : `Type the time as YYYY-MM-DD HH:MM in Central time, like ${TIME_EXAMPLE}.`;
+  }
+  const at = parsed.instant.getTime();
+  if (at <= now) return "Pick a time in the future.";
+  if (at > now + MAX_AHEAD_MS) return "Pick a time within the next 6 months.";
+  return parsed.instant;
+}
+
+export function buildScheduleRow(
+  draftMessageId: string,
+  botReplyId: string,
+): ActionRowBuilder<ButtonBuilder> {
+  const button = new ButtonBuilder()
+    .setCustomId(`${SCHEDULE_BUTTON_PREFIX}${draftMessageId}:${botReplyId}`)
+    .setLabel("Post at a set time")
+    .setStyle(ButtonStyle.Secondary);
+
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(button);
+}
+
+// #endregion
+
+// #region Handlers
 
 export async function handleScheduleButton(
   interaction: ButtonInteraction,
@@ -93,15 +157,9 @@ export async function handleScheduleSubmit(
 
   const [draftMessageId, botReplyId] = ids;
 
-  const runAt = parseChicagoDateTime(interaction.fields.getTextInputValue(WHEN_INPUT_ID));
-  if (!runAt) {
-    await replyEphemeral(interaction, {
-      content: `Type the time as YYYY-MM-DD HH:MM in Central time, like ${TIME_EXAMPLE}.`,
-    });
-    return;
-  }
-  if (runAt.getTime() <= Date.now()) {
-    await replyEphemeral(interaction, { content: "Pick a time in the future." });
+  const runAt = timeProblem(interaction.fields.getTextInputValue(WHEN_INPUT_ID), Date.now());
+  if (typeof runAt === "string") {
+    await replyEphemeral(interaction, { content: runAt });
     return;
   }
 
@@ -117,19 +175,14 @@ export async function handleScheduleSubmit(
   await interaction.deferUpdate();
 
   try {
-    const [current] = await db.select().from(draftedAnnouncements).where(byDraft(draftMessageId));
-    if (!current) {
-      await finish(MESSAGES.invalidInteraction);
-      return;
-    }
-    if (isCredited(interaction.user.id, [current.authorId])) {
-      await finish(MESSAGES.ownDraft);
-      return;
-    }
-
-    const draftMessage = await messages.fetch({ message: draftMessageId, force: true });
-    if ((draftMessage.editedTimestamp ?? 0) > reviewStartedAt) {
-      await finish("The draft changed during review. Click Approve again.");
+    const review = await reviewDraft(db, {
+      draftMessageId,
+      approverId: interaction.user.id,
+      messages,
+      reviewStartedAt,
+    });
+    if (typeof review === "string") {
+      await finish(review);
       return;
     }
 
@@ -138,14 +191,8 @@ export async function handleScheduleSubmit(
     const draft = await db.transaction(async (tx) => {
       const [claimed] = await tx
         .update(draftedAnnouncements)
-        .set({ status: "published", botMessageId: botReplyId })
-        .where(
-          and(
-            byDraft(draftMessageId),
-            eq(draftedAnnouncements.status, "pending"),
-            isNull(draftedAnnouncements.announcementMessageId),
-          ),
-        )
+        .set({ status: "scheduled", botMessageId: botReplyId })
+        .where(and(byDraft(draftMessageId), eq(draftedAnnouncements.status, "pending")))
         .returning();
       if (!claimed) return undefined;
 
@@ -157,7 +204,7 @@ export async function handleScheduleSubmit(
       const key = scheduledPostKey(claimed.id);
       // Clears the record of an earlier scheduled post of this draft, so the key is free.
       await unschedule(tx, key);
-      const details: JobDetails = { draftMessageId, approvedAt };
+      const details: JobDetails = { draftMessageId, approvedAt } satisfies PostDetails;
       if (!(await schedule(tx, { kind: SCHEDULED_POST_JOB, key, runAt, details }))) {
         throw new Error("A scheduled post for this draft is already running");
       }
@@ -165,17 +212,14 @@ export async function handleScheduleSubmit(
     });
 
     if (!draft) {
-      const approverId = await lastApproverId(db, current.id);
-      await finish(
-        approverId
-          ? `Already handled by <@${approverId}>`
-          : "This draft is already published or being published.",
-      );
+      await finish(await alreadyHandledReply(db, review.current.id));
       return;
     }
 
+    // A draft published before keeps its channel: the post updates that announcement.
+    const targetChannelId = draft.targetChannelId ?? bulletinChannelId;
     const postsAt = formatChicago(runAt);
-    const followUps = await Promise.allSettled([
+    await settleFollowUps(logger, "Scheduled, but a follow-up step failed", [
       postAction(interaction.client, actionLogChannelId, {
         embeds: [
           new EmbedBuilder()
@@ -185,7 +229,7 @@ export async function handleScheduleSubmit(
               `<@${draft.authorId}>’s message was approved by <@${interaction.user.id}>.`,
             )
             .addFields(
-              { name: "Channel", value: `<#${bulletinChannelId}>`, inline: true },
+              { name: "Channel", value: `<#${targetChannelId}>`, inline: true },
               { name: "Posts At", value: `${postsAt} Central time`, inline: true },
             )
             .setTimestamp(),
@@ -201,7 +245,7 @@ export async function handleScheduleSubmit(
               draftId: draftMessageId,
               authorId: draft.authorId,
               approverId: interaction.user.id,
-              targetChannelId: bulletinChannelId,
+              targetChannelId,
               postsAt,
             }),
           ],
@@ -210,126 +254,72 @@ export async function handleScheduleSubmit(
         });
       })(),
     ]);
-    for (const result of followUps) {
-      if (result.status === "rejected") {
-        logger.error("Scheduled, but a follow-up step failed", { error: errorType(result.reason) });
-      }
-    }
 
-    await finish(`Announcement scheduled for ${postsAt} Central time in <#${bulletinChannelId}>.`);
+    await finish(`Announcement scheduled for ${postsAt} Central time in <#${targetChannelId}>.`);
   } catch (error) {
     logger.error("Failed to schedule announcement", { error: errorType(error) });
     await finish("Failed to schedule. Nothing was changed; try again.");
   }
 }
 
-// The scheduled job: posts the approved draft to the bulletin channel.
+// The scheduled job: posts the approved draft, by default to the bulletin channel.
 export async function postScheduledAnnouncement(
   details: JobDetails,
+  signal: AbortSignal,
   { client, bulletinChannelId, actionLogChannelId, db, logger }: ScheduledPostContext,
 ): Promise<void> {
-  const { draftMessageId, approvedAt } = details;
-  if (typeof draftMessageId !== "string" || typeof approvedAt !== "number") {
+  const post = parsePostDetails(details);
+  if (!post) {
     throw new Error("Scheduled post has invalid details");
   }
+  const { draftMessageId } = post;
 
   // Only one caller can move a scheduled draft to publishing.
   const [draft] = await db
     .update(draftedAnnouncements)
     .set({ status: "publishing" })
-    .where(isScheduled(draftMessageId))
+    .where(and(byDraft(draftMessageId), eq(draftedAnnouncements.status, "scheduled")))
     .returning();
   if (!draft) {
-    logger.info("Skipped a scheduled post whose draft is no longer approved", { draftMessageId });
+    logger.info("Skipped a scheduled post whose draft is no longer scheduled", { draftMessageId });
     return;
   }
 
-  let source: SendableChannels | undefined;
   let posted = false;
   try {
     const channel = await client.channels.fetch(draft.sourceChannelId);
-    if (!channel?.isSendable() || !client.user) {
+    if (!channel?.isSendable()) {
       throw new Error("The draft's channel is unavailable");
     }
-    source = channel;
     const { messages } = channel;
 
     const draftMessage = await messages.fetch({ message: draftMessageId, force: true });
-    if ((draftMessage.editedTimestamp ?? 0) > approvedAt) {
+    if ((draftMessage.editedTimestamp ?? 0) > post.approvedAt) {
       logger.info("Skipped a scheduled post edited after approval", { draftMessageId });
       return;
     }
 
-    const { content, roles } = prepareAnnouncement(
-      draftMessage.content,
-      client.user,
-      draftMessage.guild?.roles.cache.values() ?? [],
-    );
-    const files = [...draftMessage.attachments.values()].map((att) => att.url);
-    if (!content && files.length === 0) {
-      throw new Error("The draft has no content to post");
-    }
-
-    const bulletin = await client.channels.fetch(bulletinChannelId);
-    if (!bulletin?.isSendable()) {
-      throw new Error("The bulletin channel is unavailable");
-    }
-    const announcement = await bulletin.send({
-      content,
-      files,
-      nonce: draftMessageId,
-      enforceNonce: true,
-      allowedMentions: { parse: [], roles },
+    const outcome = await publishDraft({
+      client,
+      db,
+      logger,
+      actionLogChannelId,
+      draft,
+      draftMessage,
+      channelId: bulletinChannelId,
+      approverId: (await lastApproverId(db, draft.id)) ?? client.user?.id ?? "unknown",
+      logApproval: false,
+      prompt: draft.botMessageId ? { messages, id: draft.botMessageId } : undefined,
+      signal,
     });
-    posted = true;
-
-    await db
-      .update(draftedAnnouncements)
-      .set({
-        status: "published",
-        announcementMessageId: announcement.id,
-        targetChannelId: bulletinChannelId,
-      })
-      .where(byDraft(draftMessageId));
-
-    const approverId = (await lastApproverId(db, draft.id)) ?? "unknown";
-    const followUps = await Promise.allSettled([
-      postAction(client, actionLogChannelId, {
-        embeds: [
-          buildPublishedLogEmbed({
-            authorId: draft.authorId,
-            approverId,
-            targetChannelId: bulletinChannelId,
-            messageUrl: announcement.url,
-          }),
-        ],
-      }),
-      (async () => {
-        if (!draft.botMessageId) return;
-        const prompt = await messages.fetch({ message: draft.botMessageId, force: true });
-        await prompt.edit({
-          embeds: [
-            buildStatusEmbed({
-              state: "published",
-              draftId: draftMessageId,
-              authorId: draft.authorId,
-              approverId,
-              targetChannelId: bulletinChannelId,
-              announcementUrl: announcement.url,
-            }),
-          ],
-          components: [],
-          allowedMentions: { parse: [] },
-        });
-      })(),
-    ]);
-    for (const result of followUps) {
-      if (result.status === "rejected") {
-        logger.error("Posted a scheduled announcement, but a follow-up step failed", {
-          error: errorType(result.reason),
-        });
-      }
+    if (!outcome.posted) {
+      logger.warn("A scheduled post could not go out", { draftMessageId, reason: outcome.reason });
+      return;
     }
+    posted = true;
+  } catch (error) {
+    posted ||= error instanceof PostedButNotSavedError;
+    throw error;
   } finally {
     if (!posted) {
       // Back to pending with an Approve button, so officers can approve it again.
@@ -337,26 +327,75 @@ export async function postScheduledAnnouncement(
         .update(draftedAnnouncements)
         .set({ status: "pending" })
         .where(byDraft(draftMessageId));
-      if (draft.botMessageId && source) {
-        try {
-          const prompt = await source.messages.fetch({ message: draft.botMessageId, force: true });
-          await prompt.edit({
-            embeds: [
-              buildStatusEmbed({
-                state: "pending",
-                draftId: draftMessageId,
-                authorId: draft.authorId,
-              }),
-            ],
-            components: [buildApprovalRow(draftMessageId)],
-            allowedMentions: { parse: [] },
-          });
-        } catch (error) {
-          logger.error("Could not reset the prompt of an unposted scheduled draft", {
-            error: errorType(error),
-          });
-        }
-      }
+      await settleFollowUps(logger, "Could not reset the prompt of an unposted scheduled draft", [
+        restorePendingPrompt(client, draft),
+      ]);
     }
   }
 }
+
+// Run at startup, before the scheduler starts, so a job still `running` was cut off by the
+// restart. Puts back to pending every scheduled draft whose post will not run, and every draft cut
+// off while its scheduled post was going out.
+export async function recoverStuckPosts(db: Database, now: Date): Promise<StuckPost[]> {
+  const drafts = await db
+    .select()
+    .from(draftedAnnouncements)
+    .where(inArray(draftedAnnouncements.status, ["scheduled", "publishing"]));
+  const jobs = new Map(
+    (
+      await findJobs(
+        db,
+        drafts.map((draft) => scheduledPostKey(draft.id)),
+      )
+    ).map((job) => [job.key, job]),
+  );
+
+  const stuck = drafts.flatMap((draft): StuckPost[] => {
+    const job = jobs.get(scheduledPostKey(draft.id));
+    if (draft.status === "scheduled") {
+      const willRun = job?.status === "pending" && !isTooLate(job.runAt, now);
+      return willRun ? [] : [{ draft, reason: "missed" }];
+    }
+    return job?.status === "running" ? [{ draft, reason: "interrupted" }] : [];
+  });
+
+  if (stuck.length === 0) return stuck;
+  await db.transaction(async (tx) => {
+    for (const { draft } of stuck) {
+      await tx
+        .update(draftedAnnouncements)
+        .set({ status: "pending" })
+        .where(
+          and(eq(draftedAnnouncements.id, draft.id), eq(draftedAnnouncements.status, draft.status)),
+        );
+      await unschedule(tx, scheduledPostKey(draft.id));
+    }
+  });
+  return stuck;
+}
+
+// Once Discord is ready: gives each stuck draft its Approve button back and tells the officers.
+export async function reportStuckPosts(
+  client: Client,
+  stuck: readonly StuckPost[],
+  actionLogChannelId: string,
+  logger: Logger,
+): Promise<void> {
+  await settleFollowUps(
+    logger,
+    "Could not report a stuck scheduled post",
+    stuck.flatMap(({ draft, reason }) => [
+      restorePendingPrompt(client, draft),
+      postAction(client, actionLogChannelId, {
+        content:
+          reason === "missed"
+            ? `Scheduled post #${draft.id} was missed while the bot was offline; it needs approving again.`
+            : `Scheduled post #${draft.id} was interrupted while posting; ` +
+              "check whether it went out before approving it again.",
+      }),
+    ]),
+  );
+}
+
+// #endregion
