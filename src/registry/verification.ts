@@ -14,8 +14,8 @@ import { keyedHash } from "./keyed_hash.ts";
 const CODE_LIFETIME_MS = 10 * 60_000;
 const MAX_WRONG_CODES = 5;
 // The daily limits on code emails, in Chicago days. Change them here only.
-export const CODE_EMAILS_PER_ACCOUNT_PER_DAY = 3;
-export const CODE_EMAILS_PER_ADDRESS_PER_DAY = 3;
+export const CODE_EMAILS_PER_ACCOUNT_PER_DAY = 5;
+export const CODE_EMAILS_PER_ADDRESS_PER_DAY = 5;
 
 export interface CodeRecipient {
   readonly discordUserId: string;

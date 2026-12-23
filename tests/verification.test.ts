@@ -117,7 +117,7 @@ describe.skipIf(!hasTestDatabase)("one-time codes (real Postgres)", () => {
   });
 
   test("asking for a code over the daily limit deletes the expired one", async () => {
-    for (let send = 0; send < 3; send++) {
+    for (let send = 0; send < 5; send++) {
       await issue(MEMBER, NOW);
     }
     const afterExpiry = new Date(NOW.getTime() + 10 * MINUTE);
@@ -173,9 +173,9 @@ describe.skipIf(!hasTestDatabase)("one-time codes (real Postgres)", () => {
     expect(results.map((check) => check.result).sort()).toEqual(["correct", "none"]);
   });
 
-  test("at most 3 code emails a day per Discord account", async () => {
+  test("at most 5 code emails a day per Discord account", async () => {
     const statuses: string[] = [];
-    for (let send = 0; send < 4; send++) {
+    for (let send = 0; send < 6; send++) {
       const issued = await issueCode(
         database.db,
         key,
@@ -185,13 +185,13 @@ describe.skipIf(!hasTestDatabase)("one-time codes (real Postgres)", () => {
       statuses.push(issued.status);
     }
 
-    expect(statuses).toEqual(["issued", "issued", "issued", "limit"]);
+    expect(statuses).toEqual(["issued", "issued", "issued", "issued", "issued", "limit"]);
     // Another account has its own count.
     await issue(OTHER_MEMBER, NOW, true, OTHER_EMAIL_HASH);
   });
 
   test("only the first refusal of the day is marked as the first", async () => {
-    for (let send = 0; send < 3; send++) {
+    for (let send = 0; send < 5; send++) {
       await issue();
     }
     const refusals = [];
@@ -212,11 +212,13 @@ describe.skipIf(!hasTestDatabase)("one-time codes (real Postgres)", () => {
     ]);
   });
 
-  test("at most 3 code emails a day to one address, across Discord accounts", async () => {
+  test("at most 5 code emails a day to one address, across Discord accounts", async () => {
     await issue(MEMBER, NOW, true);
     // Paid or not, the address counts the same.
     await issue(OTHER_MEMBER, NOW, false);
     await issue(THIRD_MEMBER, NOW, true);
+    await issue(MEMBER, NOW, false);
+    await issue(OTHER_MEMBER, NOW, true);
 
     const refused = await issueCode(
       database.db,
@@ -225,14 +227,16 @@ describe.skipIf(!hasTestDatabase)("one-time codes (real Postgres)", () => {
       NOW,
     );
     expect(refused).toEqual({ status: "limit", firstRefusal: "address" });
-    // The refusal still counts against the account: after it and two sends, the account is done.
+    // The refusal still counts against the account: after it and four sends, the account is done.
     await issue(FOURTH_MEMBER, NOW, true, OTHER_EMAIL_HASH);
     await issue(FOURTH_MEMBER, NOW, true, "fake-email-hash-3");
+    await issue(FOURTH_MEMBER, NOW, true, "fake-email-hash-4");
+    await issue(FOURTH_MEMBER, NOW, true, "fake-email-hash-5");
     expect(
       await issueCode(
         database.db,
         key,
-        { discordUserId: FOURTH_MEMBER, emailHash: "fake-email-hash-4", eligible: true },
+        { discordUserId: FOURTH_MEMBER, emailHash: "fake-email-hash-6", eligible: true },
         NOW,
       ),
     ).toEqual({ status: "limit", firstRefusal: "account" });
@@ -241,7 +245,7 @@ describe.skipIf(!hasTestDatabase)("one-time codes (real Postgres)", () => {
   test("the daily email count starts over at midnight in Chicago", async () => {
     // 23:59 on October 19 in Chicago, already October 20 in UTC.
     const lateEvening = new Date("2026-10-20T04:59:00.000Z");
-    for (let send = 0; send < 3; send++) {
+    for (let send = 0; send < 5; send++) {
       await issue(MEMBER, lateEvening);
     }
     const limited = await issueCode(
@@ -286,6 +290,8 @@ describe.skipIf(!hasTestDatabase)("one-time codes (real Postgres)", () => {
     });
 
     test("counts toward the daily limit", async () => {
+      await issue(MEMBER, NOW, true);
+      await issue(MEMBER, NOW, false);
       await issue(MEMBER, NOW, true);
       await issue(MEMBER, NOW, false);
       await issue(MEMBER, NOW, true);
