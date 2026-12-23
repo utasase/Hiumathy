@@ -5,11 +5,13 @@ import { errorType } from "../core/logger.ts";
 import type { BotModule } from "../core/module.ts";
 
 import { hiumathyCommand } from "./command.ts";
+import { setUpSaseKnowledge } from "./knowledge.ts";
 import { handleHiumathyCommand } from "./switch.ts";
 
 export const aiModule: BotModule = {
   name: "ai",
-  register({ client, config, db, logger }) {
+  async register(context) {
+    const { client, config, db, logger } = context;
     client.on(Events.InteractionCreate, (interaction) => {
       if (!interaction.isChatInputCommand()) return;
       void handleHiumathyCommand(interaction, {
@@ -24,6 +26,8 @@ export const aiModule: BotModule = {
 
     registerGuildCommand(client, logger, hiumathyCommand);
 
+    const { jobs } = await setUpSaseKnowledge(context);
     logger.info("AI module registered");
+    return { jobs };
   },
 };

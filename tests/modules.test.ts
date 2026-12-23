@@ -38,6 +38,11 @@ function mockModuleRegistrationDatabase() {
       if (property === "update") {
         return () => ({ set: () => ({ where: async () => [] }) });
       }
+      if (property === "insert") {
+        return () => ({
+          values: () => ({ onConflictDoNothing: () => ({ returning: async () => [] }) }),
+        });
+      }
       return Reflect.get(target, property, receiver);
     },
   });
