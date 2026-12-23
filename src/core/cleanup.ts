@@ -1,13 +1,13 @@
 // Deletes personal data past the limits in #45. Each table that holds personal data adds its
 // limit here when it is created.
 
-import { and, eq, gt, inArray, lte, max, notInArray, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, lt, lte, max, notInArray, sql } from "drizzle-orm";
 
-import { ANNOUNCEMENT_APPROVE_ACTION, postAction, recordAction } from "./action_logger.ts";
+import { ANNOUNCEMENT_APPROVE_ACTION, count, postAction, recordAction } from "./action_logger.ts";
 import type { Database } from "./db.ts";
 import type { BotContext, ModuleSetup } from "./module.ts";
-import { nextChicagoTime, schedule } from "./scheduler.ts";
-import { actionLog, draftedAnnouncements } from "./schema.ts";
+import { chicagoDate, nextChicagoTime, schedule } from "./scheduler.ts";
+import { actionLog, draftedAnnouncements, paidMembers } from "./schema.ts";
 
 export const DATA_CLEANUP_JOB = "data-cleanup";
 const CLEANUP_HOUR = 4;
@@ -17,6 +17,16 @@ export interface DeletedCounts {
   readonly publishedDrafts: number;
   readonly actionLogEntries: number;
   readonly unpublishedDrafts: number;
+  readonly paidMemberRows: number;
+}
+
+// Last school year's label, e.g. `2025-26` on any day from 2026-08-01 to 2027-07-31 in Chicago.
+// Older paid-member lists are deleted; last year's stays for the renewal grace period (#23).
+function lastSchoolYear(now: Date): string {
+  const today = chicagoDate(now);
+  const year = Number(today.slice(0, 4));
+  const start = Number(today.slice(5, 7)) >= 8 ? year - 1 : year - 2;
+  return `${start}-${String((start + 1) % 100).padStart(2, "0")}`;
 }
 
 function monthsBefore(now: Date, months: number): Date {
@@ -83,17 +93,19 @@ export async function deleteExpiredData(
       .delete(actionLog)
       .where(lte(actionLog.createdAt, cutoff))
       .returning({ id: actionLog.id });
+    // School-year labels have a fixed width, so they sort in year order.
+    const members = await tx
+      .delete(paidMembers)
+      .where(lt(paidMembers.schoolYear, lastSchoolYear(now)))
+      .returning({ id: paidMembers.id });
     await recordAction(tx, { actorId: botId, action: CLEANUP_ACTION, targetId: now.toISOString() });
     return {
       publishedDrafts: drafts.length,
       actionLogEntries: entries.length,
       unpublishedDrafts: unpublished.length,
+      paidMemberRows: members.length,
     };
   });
-}
-
-function count(n: number, one: string, many: string): string {
-  return `${n} ${n === 1 ? one : many}`;
 }
 
 function summarize(deleted: DeletedCounts): string {
@@ -108,9 +120,10 @@ function summarize(deleted: DeletedCounts): string {
     "unpublished announcement draft",
     "unpublished announcement drafts",
   );
+  const members = count(deleted.paidMemberRows, "paid-member row", "paid-member rows");
   return (
     `Data cleanup: deleted ${drafts} and ${entries} older than 1 year, ` +
-    `and ${unpublished} older than 1 month.`
+    `${unpublished} older than 1 month, and ${members} from before last school year.`
   );
 }
 

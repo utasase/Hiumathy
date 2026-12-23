@@ -2,9 +2,12 @@
 // `bun run db:generate` to create the matching SQL migration in migrations/.
 // `bun run db:migrate` to create the tables based from migrations/
 
+import { sql } from "drizzle-orm";
 import {
   bigint,
   bigserial,
+  check,
+  date,
   index,
   jsonb,
   pgEnum,
@@ -68,3 +71,34 @@ export const aiOff = pgTable("ai_off", {
   scope: text("scope").primaryKey(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 });
+
+export const membershipKind = pgEnum("membership_kind", ["semester", "year"]);
+export type MembershipKind = (typeof membershipKind.enumValues)[number];
+
+// The paid-member sheet (#18), replaced for its school year on each sync. Holds names, so it
+// must be in the #45 data cleanup. Emails and MavIDs are stored only as keyed hashes.
+export const paidMembers = pgTable(
+  "paid_members",
+  {
+    id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+    schoolYear: text("school_year").notNull(),
+    emailHash: text("email_hash"),
+    mavIdHash: text("mav_id_hash"),
+    name: text("name").notNull(),
+    membership: membershipKind("membership").notNull(),
+    // Null when the sheet's DATE cell is blank or unreadable.
+    paidOn: date("paid_on", { mode: "string" }),
+    // The days, in Chicago, the membership counts for: its semester or its school year.
+    coversFrom: date("covers_from", { mode: "string" }).notNull(),
+    coversUntil: date("covers_until", { mode: "string" }).notNull(),
+  },
+  (table) => [
+    index("paid_members_school_year_idx").on(table.schoolYear),
+    index("paid_members_email_hash_idx").on(table.emailHash),
+    index("paid_members_mav_id_hash_idx").on(table.mavIdHash),
+    check(
+      "paid_members_has_identifier",
+      sql`${table.emailHash} IS NOT NULL OR ${table.mavIdHash} IS NOT NULL`,
+    ),
+  ],
+);

@@ -162,6 +162,76 @@ describe("loadConfig", () => {
     ]);
   });
 
+  describe("paid-member sync settings", () => {
+    const PRIVATE_KEY = "-----BEGIN PRIVATE KEY-----\nZmFrZS1rZXk=\n-----END PRIVATE KEY-----\n";
+    const paidMemberEnv = {
+      PAID_MEMBERS_SHEET_ID: "fake-sheet-id",
+      PAID_MEMBERS_SCHOOL_YEAR: "2026-27",
+      MEMBER_HASH_KEY: "k".repeat(32),
+      GOOGLE_SERVICE_ACCOUNT_EMAIL: "bot@example-project.iam.gserviceaccount.com",
+      GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY: PRIVATE_KEY,
+    };
+
+    function issuesFor(overrides: Record<string, string | undefined>): readonly string[] {
+      try {
+        loadConfig(makeValidEnv({ ...paidMemberEnv, ...overrides }));
+      } catch (err) {
+        return (err as ConfigError).issues;
+      }
+      return [];
+    }
+
+    test("loads the sheet, school year, hash key and service account when all are set", () => {
+      const config = loadConfig(makeValidEnv(paidMemberEnv));
+
+      expect(config.paidMembers).toEqual({
+        sheetId: "fake-sheet-id",
+        schoolYear: "2026-27",
+        hashKey: "k".repeat(32),
+        serviceAccount: {
+          email: "bot@example-project.iam.gserviceaccount.com",
+          privateKey: PRIVATE_KEY,
+        },
+      });
+    });
+
+    test("turns the sync off, without an error, when none are set", () => {
+      const config = loadConfig(makeValidEnv());
+      expect(config.paidMembers).toBeUndefined();
+    });
+
+    test("reads a private key written on one line with \\n escapes", () => {
+      const oneLine = PRIVATE_KEY.replaceAll("\n", "\\n");
+      const config = loadConfig(
+        makeValidEnv({ ...paidMemberEnv, GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY: oneLine }),
+      );
+      expect(config.paidMembers?.serviceAccount.privateKey).toBe(PRIVATE_KEY);
+    });
+
+    test("names each missing setting when only some are set", () => {
+      expect(
+        issuesFor({ PAID_MEMBERS_SCHOOL_YEAR: undefined, GOOGLE_SERVICE_ACCOUNT_EMAIL: " " }),
+      ).toEqual([
+        "PAID_MEMBERS_SCHOOL_YEAR is required when the paid-member sync is configured",
+        "GOOGLE_SERVICE_ACCOUNT_EMAIL is required when the paid-member sync is configured",
+      ]);
+    });
+
+    test("rejects a malformed school year, short hash key and non-PEM key without values", () => {
+      const issues = issuesFor({
+        PAID_MEMBERS_SCHOOL_YEAR: "2026-28",
+        MEMBER_HASH_KEY: "too-short-secret",
+        GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY: "not-a-pem-secret",
+      });
+      expect(issues).toEqual([
+        "PAID_MEMBERS_SCHOOL_YEAR must be a school year like 2026-27",
+        "MEMBER_HASH_KEY must be at least 32 characters",
+        "GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY must be a PEM private key",
+      ]);
+      expect(issues.join(" ")).not.toContain("secret");
+    });
+  });
+
   test("supports enabling a subset or zero feature modules and rejects unknown module names", () => {
     const subset = loadConfig(makeValidEnv({ ENABLED_MODULES: "ai, points, ai" }));
     expect(subset.enabledModules).toEqual(["ai", "points"]);

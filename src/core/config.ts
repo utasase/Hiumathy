@@ -5,6 +5,30 @@ export type ModuleName = (typeof ALL_MODULES)[number];
 const MODULE_SET: ReadonlySet<string> = new Set(ALL_MODULES);
 const SNOWFLAKE_PATTERN = /^\d{17,20}$/;
 const HOUSE_NAME_PATTERN = /^[a-z0-9_-]+$/;
+const SCHOOL_YEAR_PATTERN = /^(\d{4})-(\d{2})$/;
+const MIN_HASH_KEY_LENGTH = 32;
+const PAID_MEMBER_KEYS = [
+  "PAID_MEMBERS_SHEET_ID",
+  "PAID_MEMBERS_SCHOOL_YEAR",
+  "MEMBER_HASH_KEY",
+  "GOOGLE_SERVICE_ACCOUNT_EMAIL",
+  "GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY",
+] as const;
+
+export interface ServiceAccount {
+  readonly email: string;
+  // PKCS#8 PEM, as in the service account's JSON key file.
+  readonly privateKey: string;
+}
+
+export interface PaidMembersConfig {
+  // This school year's spreadsheet. Officers start a new one each year and update both values.
+  readonly sheetId: string;
+  readonly schoolYear: string;
+  // HMAC key for student emails and MavIDs.
+  readonly hashKey: string;
+  readonly serviceAccount: ServiceAccount;
+}
 
 export interface BotConfig {
   readonly token: string;
@@ -28,6 +52,8 @@ export interface BotConfig {
     readonly forms: string;
   };
   readonly enabledModules: readonly ModuleName[];
+  // Unset when none of its variables are, e.g. on a test server with no Google account.
+  readonly paidMembers?: PaidMembersConfig;
 }
 
 export class ConfigError extends Error {
@@ -167,6 +193,53 @@ function parseEnabledModules(raw: string | undefined, issues: string[]): ModuleN
   return enabled;
 }
 
+// "2026-27": the second year must follow the first.
+function isSchoolYear(value: string): boolean {
+  const match = SCHOOL_YEAR_PATTERN.exec(value);
+  return match !== null && (Number(match[1]) + 1) % 100 === Number(match[2]);
+}
+
+// All or nothing: none set turns the sync off, so other features run without Google access.
+function parsePaidMembers(
+  env: Record<string, string | undefined>,
+  issues: string[],
+): PaidMembersConfig | undefined {
+  if (PAID_MEMBER_KEYS.every((key) => !env[key]?.trim())) {
+    return undefined;
+  }
+  const values: Partial<Record<(typeof PAID_MEMBER_KEYS)[number], string>> = {};
+  for (const key of PAID_MEMBER_KEYS) {
+    const value = env[key]?.trim();
+    if (value) {
+      values[key] = value;
+    } else {
+      issues.push(`${key} is required when the paid-member sync is configured`);
+    }
+  }
+  const schoolYear = values.PAID_MEMBERS_SCHOOL_YEAR ?? "";
+  if (schoolYear && !isSchoolYear(schoolYear)) {
+    issues.push("PAID_MEMBERS_SCHOOL_YEAR must be a school year like 2026-27");
+  }
+  const hashKey = values.MEMBER_HASH_KEY ?? "";
+  if (hashKey && hashKey.length < MIN_HASH_KEY_LENGTH) {
+    issues.push(`MEMBER_HASH_KEY must be at least ${MIN_HASH_KEY_LENGTH} characters`);
+  }
+  // A .env file holds the key on one line, with its line breaks written as \n.
+  const privateKey = `${(values.GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY ?? "").replaceAll("\\n", "\n").trim()}\n`;
+  if (
+    values.GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY &&
+    !privateKey.startsWith("-----BEGIN PRIVATE KEY-----")
+  ) {
+    issues.push("GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY must be a PEM private key");
+  }
+  return {
+    sheetId: values.PAID_MEMBERS_SHEET_ID ?? "",
+    schoolYear,
+    hashKey,
+    serviceAccount: { email: values.GOOGLE_SERVICE_ACCOUNT_EMAIL ?? "", privateKey },
+  };
+}
+
 export function loadConfig(env: Record<string, string | undefined> = process.env): BotConfig {
   const issues: string[] = [];
 
@@ -199,6 +272,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const houseLeaderRoles = parseHouseRoleIds(rawHouseLeaderRoles, "HOUSE_LEADER_ROLE_IDS", issues);
 
   const enabledModules = parseEnabledModules(env.ENABLED_MODULES, issues);
+  const paidMembers = parsePaidMembers(env, issues);
 
   if (issues.length > 0) {
     throw new ConfigError(issues);
@@ -226,5 +300,6 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       forms: formsChannelId,
     },
     enabledModules,
+    ...(paidMembers !== undefined ? { paidMembers } : {}),
   };
 }
