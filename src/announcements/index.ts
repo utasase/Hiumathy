@@ -1,6 +1,7 @@
 import { Events } from "discord.js";
 import { eq } from "drizzle-orm";
 
+import { registerGuildCommand } from "../core/commands.ts";
 import type { BotModule } from "../core/module.ts";
 import { draftedAnnouncements } from "../core/schema.ts";
 
@@ -17,7 +18,7 @@ import {
   handleSubmitDraftCommand,
   replyWithApprovalButton,
 } from "./approval.ts";
-import { registerAnnouncementCommands } from "./command.ts";
+import { submitDraftCommand } from "./command.ts";
 
 const MIN_DRAFT_LENGTH: number = 200;
 
@@ -77,19 +78,7 @@ export const announcementsModule: BotModule = {
       }
     });
 
-    client.once(Events.ClientReady, (readyClient) => {
-      const guildId = readyClient.guilds.cache.first()?.id;
-      if (!guildId) {
-        logger.error("Failed to register announcement commands: bot is not in a guild");
-        return;
-      }
-
-      registerAnnouncementCommands(readyClient, guildId).catch((error: unknown) => {
-        logger.error("Failed to register announcement commands", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
-    });
+    registerGuildCommand(client, logger, submitDraftCommand);
 
     logger.info("Announcements module registered");
 
