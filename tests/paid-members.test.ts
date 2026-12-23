@@ -119,7 +119,12 @@ describe("parsePaidMemberSheet", () => {
       "2026-27",
     );
 
-    expect(parsed).toEqual({ entries: [], undatedSemesterRows: 0, rowsWithoutId: 0 });
+    expect(parsed).toEqual({
+      entries: [],
+      undatedSemesterRows: 0,
+      rowsWithoutId: 0,
+      outsideSchoolYearRows: 0,
+    });
   });
 
   test("a 0 or an unticked box in a membership column is not a payment", () => {
@@ -236,6 +241,25 @@ describe("parsePaidMemberSheet", () => {
       ["Email Only", "only@example.com", null],
     ]);
     expect(parsed.rowsWithoutId).toBe(1);
+  });
+
+  test("counts saved rows dated outside the school year, as a sign of the wrong school year", () => {
+    const parsed = parsePaidMemberSheet(
+      [
+        HEADER,
+        row({ date: "7/31/2026", name: "Day Before", mavId: 1000000018, year: 20 }),
+        row({ date: "8/1/2026", name: "First Day", mavId: 1000000019, year: 20 }),
+        row({ date: "7/31/2027", name: "Last Day", mavId: 1000000020, semester: 15 }),
+        row({ date: "8/1/2027", name: "Day After", mavId: 1000000021, semester: 15 }),
+        row({ date: "", name: "Undated", mavId: 1000000022, year: 20 }),
+        row({ date: "1/1/2020", name: "Not Saved", year: 20 }),
+      ],
+      SYNCED_ON,
+      "2026-27",
+    );
+
+    expect(parsed.entries).toHaveLength(5);
+    expect(parsed.outsideSchoolYearRows).toBe(2);
   });
 
   test("rejects a sheet missing a needed column, naming the column", () => {

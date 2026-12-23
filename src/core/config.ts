@@ -1,3 +1,5 @@
+import type { ServiceAccount } from "../registry/google_sheets.ts";
+
 export const ALL_MODULES = ["ai", "registry", "points", "announcements", "meetings"] as const;
 
 export type ModuleName = (typeof ALL_MODULES)[number];
@@ -21,10 +23,7 @@ export interface PaidMembersConfig {
   readonly schoolYear: string;
   // HMAC key for student emails and MavIDs.
   readonly hashKey: string;
-  readonly serviceAccount: {
-    readonly email: string;
-    readonly privateKey: string;
-  };
+  readonly serviceAccount: ServiceAccount;
 }
 
 export interface BotConfig {

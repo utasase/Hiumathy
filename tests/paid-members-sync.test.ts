@@ -136,6 +136,7 @@ describe.skipIf(!hasTestDatabase)("paid-member sync (real Postgres)", () => {
   let keys: CryptoKeyPair;
   let privateKeyPem: string;
   let posted: { content?: string; allowedMentions?: unknown }[];
+  let failPosts: boolean;
   let logs: string[];
   // What the fake Sheets API returns as `values`.
   let sheetValues: unknown;
@@ -169,6 +170,9 @@ describe.skipIf(!hasTestDatabase)("paid-member sync (real Postgres)", () => {
       id: ACTION_LOG_CHANNEL_ID,
       isSendable: () => true,
       send: async (payload: { content?: string; allowedMentions?: unknown }) => {
+        if (failPosts) {
+          throw new Error("Discord is down");
+        }
         posted.push(payload);
         return {};
       },
@@ -234,6 +238,7 @@ describe.skipIf(!hasTestDatabase)("paid-member sync (real Postgres)", () => {
 
   beforeEach(async () => {
     posted = [];
+    failPosts = false;
     logs = [];
     requests = [];
     sheetValues = sheet();
@@ -276,10 +281,7 @@ describe.skipIf(!hasTestDatabase)("paid-member sync (real Postgres)", () => {
     expect(await paid({ mavId: "1000000099" })).toBe(false);
     expect(posted).toEqual([
       {
-        content:
-          "Paid-member sync for 2026-27: 3 rows saved, 3 added and 0 removed. " +
-          "0 semester rows had an unreadable date and were counted for the current semester; " +
-          "0 rows were skipped for having no MavID or email.",
+        content: "Paid-member sync for 2026-27: 3 rows saved, 3 added and 0 removed.",
         allowedMentions: { parse: [] },
       },
     ]);
@@ -298,9 +300,38 @@ describe.skipIf(!hasTestDatabase)("paid-member sync (real Postgres)", () => {
     expect(await paid({ email: BLAIR.email })).toBe(true);
     expect(posted[0]?.content).toBe(
       "Paid-member sync for 2026-27: 1 row saved, 1 added and 0 removed. " +
-        "1 semester row had an unreadable date and was counted for the current semester; " +
+        "1 semester row had an unreadable date and was counted for the current semester. " +
         "1 row was skipped for having no MavID or email.",
     );
+  });
+
+  test("the summary warns when saved rows are dated outside the school year", async () => {
+    // A sheet for 2027-28 read while PAID_MEMBERS_SCHOOL_YEAR still says 2026-27.
+    sheetValues = [
+      HEADER,
+      sheetRow(ALEX, 0).with(1, "9/1/2027"),
+      sheetRow(CASEY, 1).with(1, "9/2/2027"),
+      sheetRow(BLAIR, 2),
+    ];
+
+    await runSync();
+
+    expect(posted[0]?.content).toBe(
+      "Paid-member sync for 2026-27: 3 rows saved, 3 added and 0 removed. " +
+        "2 rows are dated outside 2026-27; check PAID_MEMBERS_SCHOOL_YEAR.",
+    );
+  });
+
+  test("a failed post to the action log fails the job but keeps the new list", async () => {
+    sheetValues = sheet(ALEX);
+    failPosts = true;
+
+    await expect(runSync()).rejects.toThrow("Discord is down");
+
+    expect(await paid({ email: ALEX.email })).toBe(true);
+    expect(await actionRows()).toEqual([
+      { actorId: BOT_ID, action: "paid_members.sync", targetId: "2026-27" },
+    ]);
   });
 
   test("a later sync adds new members and removes those taken off the sheet", async () => {

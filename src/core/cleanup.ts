@@ -3,7 +3,7 @@
 
 import { and, eq, gt, inArray, lt, lte, max, notInArray, sql } from "drizzle-orm";
 
-import { ANNOUNCEMENT_APPROVE_ACTION, postAction, recordAction } from "./action_logger.ts";
+import { ANNOUNCEMENT_APPROVE_ACTION, count, postAction, recordAction } from "./action_logger.ts";
 import type { Database } from "./db.ts";
 import type { BotContext, ModuleSetup } from "./module.ts";
 import { chicagoDate, nextChicagoTime, schedule } from "./scheduler.ts";
@@ -106,10 +106,6 @@ export async function deleteExpiredData(
       paidMemberRows: members.length,
     };
   });
-}
-
-function count(n: number, one: string, many: string): string {
-  return `${n} ${n === 1 ? one : many}`;
 }
 
 function summarize(deleted: DeletedCounts): string {

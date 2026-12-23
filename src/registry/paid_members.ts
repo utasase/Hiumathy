@@ -3,7 +3,7 @@
 
 import { and, eq, gte, lte } from "drizzle-orm";
 
-import { postAction, recordAction } from "../core/action_logger.ts";
+import { count, postAction, recordAction } from "../core/action_logger.ts";
 import type { PaidMembersConfig } from "../core/config.ts";
 import type { Database } from "../core/db.ts";
 import type { BotContext, ModuleSetup } from "../core/module.ts";
@@ -38,7 +38,7 @@ type Column = keyof typeof COLUMNS;
 
 export type MemberIdentifier = { readonly email: string } | { readonly mavId: string };
 
-export interface PaidMemberEntry {
+interface PaidMemberEntry {
   readonly name: string;
   readonly email: string | null;
   readonly mavId: string | null;
@@ -49,12 +49,15 @@ export interface PaidMemberEntry {
   readonly coversUntil: string;
 }
 
-export interface ParsedSheet {
+interface ParsedSheet {
   readonly entries: PaidMemberEntry[];
   // Semester rows whose DATE could not be read, counted for the semester of the sync instead.
   readonly undatedSemesterRows: number;
   // Rows with a membership but neither a MavID nor an email, which nobody could register with.
   readonly rowsWithoutId: number;
+  // Saved rows whose DATE is outside the school year: a sign the sheet ID was changed for a new
+  // year without PAID_MEMBERS_SCHOOL_YEAR.
+  readonly outsideSchoolYearRows: number;
 }
 
 // Names only the column: the sheet's cells hold personal data.
@@ -138,6 +141,7 @@ export function parsePaidMemberSheet(
   const entries: PaidMemberEntry[] = [];
   let undatedSemesterRows = 0;
   let rowsWithoutId = 0;
+  let outsideSchoolYearRows = 0;
   for (const row of body) {
     const membership: MembershipKind | undefined =
       isFilled(row[at.year]) || isFilled(row[at.yearAndShirt])
@@ -158,6 +162,10 @@ export function parsePaidMemberSheet(
     if (membership === "semester" && !paidOn) {
       undatedSemesterRows++;
     }
+    // ISO dates compare in date order.
+    if (paidOn && (paidOn < wholeYear.coversFrom || paidOn > wholeYear.coversUntil)) {
+      outsideSchoolYearRows++;
+    }
     entries.push({
       name: text(row[at.name]),
       email,
@@ -167,7 +175,7 @@ export function parsePaidMemberSheet(
       ...(membership === "year" ? wholeYear : semesterOf(paidOn ?? syncedOn)),
     });
   }
-  return { entries, undatedSemesterRows, rowsWithoutId };
+  return { entries, undatedSemesterRows, rowsWithoutId, outsideSchoolYearRows };
 }
 
 async function importHashKey(hashKey: string): Promise<CryptoKey> {
@@ -190,8 +198,7 @@ async function hashWith(key: CryptoKey, identifier: MemberIdentifier): Promise<s
   return Buffer.from(signature).toString("hex");
 }
 
-// HMAC-SHA256 of the normalized email (trimmed, lowercase) or MavID (trimmed).
-export async function hashMemberId(hashKey: string, identifier: MemberIdentifier): Promise<string> {
+async function hashMemberId(hashKey: string, identifier: MemberIdentifier): Promise<string> {
   return hashWith(await importHashKey(hashKey), identifier);
 }
 
@@ -215,7 +222,7 @@ export async function isPaidMember(
   return row !== undefined;
 }
 
-export interface SavedCounts {
+interface SavedCounts {
   readonly saved: number;
   readonly added: number;
   readonly removed: number;
@@ -238,7 +245,7 @@ function allHashes(rows: readonly Hashes[]): Set<string> {
 
 // Replaces the school year's list and records the sync, in one transaction. A row counts as
 // added or removed when neither its email nor its MavID is on the other list.
-export async function replacePaidMembers(
+async function replacePaidMembers(
   db: Database,
   settings: Pick<PaidMembersConfig, "schoolYear" | "hashKey">,
   entries: readonly PaidMemberEntry[],
@@ -278,21 +285,33 @@ export async function replacePaidMembers(
   });
 }
 
-function count(n: number, one: string, many: string): string {
-  return `${n} ${n === 1 ? one : many}`;
-}
-
 function summarize(schoolYear: string, saved: SavedCounts, parsed: ParsedSheet): string {
-  const undated = parsed.undatedSemesterRows;
-  const skipped = parsed.rowsWithoutId;
-  return (
+  const sentences = [
     `Paid-member sync for ${schoolYear}: ${count(saved.saved, "row", "rows")} saved, ` +
-    `${saved.added} added and ${saved.removed} removed. ` +
-    `${count(undated, "semester row", "semester rows")} had an ` +
-    `unreadable date and ${undated === 1 ? "was" : "were"} counted for the current semester; ` +
-    `${count(skipped, "row", "rows")} ${skipped === 1 ? "was" : "were"} skipped for having ` +
-    "no MavID or email."
-  );
+      `${saved.added} added and ${saved.removed} removed.`,
+  ];
+  const undated = parsed.undatedSemesterRows;
+  if (undated > 0) {
+    sentences.push(
+      `${count(undated, "semester row", "semester rows")} had an unreadable date and ` +
+        `${undated === 1 ? "was" : "were"} counted for the current semester.`,
+    );
+  }
+  const skipped = parsed.rowsWithoutId;
+  if (skipped > 0) {
+    sentences.push(
+      `${count(skipped, "row", "rows")} ${skipped === 1 ? "was" : "were"} skipped for having ` +
+        "no MavID or email.",
+    );
+  }
+  const outside = parsed.outsideSchoolYearRows;
+  if (outside > 0) {
+    sentences.push(
+      `${count(outside, "row", "rows")} ${outside === 1 ? "is" : "are"} dated outside ` +
+        `${schoolYear}; check PAID_MEMBERS_SCHOOL_YEAR.`,
+    );
+  }
+  return sentences.join(" ");
 }
 
 // Runs whenever the registry module is enabled. The daily run is keyed by its date, so one
@@ -314,14 +333,6 @@ export async function paidMembersSetup(
     runAt: nextChicagoTime(now, SYNC_HOUR),
     repeat: "daily",
   });
-
-  const post = async (content: string): Promise<void> => {
-    try {
-      await postAction(client, config.channels.actionLog, { content });
-    } catch {
-      logger.warn("Could not post the paid-member sync to the action log");
-    }
-  };
 
   return {
     jobs: {
@@ -345,21 +356,19 @@ export async function paidMembersSetup(
               ? err.message
               : "unexpected error";
           logger.error("Paid-member sync failed", { reason });
-          try {
-            await recordAction(db, {
-              actorId: botId,
-              action: SYNC_FAILED_ACTION,
-              targetId: settings.schoolYear,
-            });
-          } catch {
-            logger.warn("Could not record the failed paid-member sync in the action log");
-          }
-          await post(
-            `Paid-member sync for ${settings.schoolYear} failed: ${reason}. Kept the previous list.`,
-          );
+          await recordAction(db, {
+            actorId: botId,
+            action: SYNC_FAILED_ACTION,
+            targetId: settings.schoolYear,
+          });
+          await postAction(client, config.channels.actionLog, {
+            content: `Paid-member sync for ${settings.schoolYear} failed: ${reason}. Kept the previous list.`,
+          });
           throw err;
         }
-        await post(content);
+        // The new list is already committed: if this post fails the job is marked failed and
+        // the next run is tomorrow.
+        await postAction(client, config.channels.actionLog, { content });
       },
     },
   };

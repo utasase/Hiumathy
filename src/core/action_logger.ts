@@ -34,3 +34,8 @@ export async function postAction(
 
   await channel.send({ ...message, allowedMentions: { parse: [] } });
 }
+
+// For action-log summaries, e.g. `count(1, "row", "rows")` is `1 row`.
+export function count(n: number, one: string, many: string): string {
+  return `${n} ${n === 1 ? one : many}`;
+}

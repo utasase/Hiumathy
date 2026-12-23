@@ -81,7 +81,6 @@ export const paidMembers = pgTable(
   "paid_members",
   {
     id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
-    // As in PAID_MEMBERS_SCHOOL_YEAR, e.g. `2026-27`.
     schoolYear: text("school_year").notNull(),
     emailHash: text("email_hash"),
     mavIdHash: text("mav_id_hash"),
