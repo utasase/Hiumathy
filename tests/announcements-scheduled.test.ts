@@ -1,14 +1,14 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import type { Client, ModalSubmitInteraction } from "discord.js";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sql";
 
 import { registerEnabledModules } from "../src/core/bot.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { runMigrations } from "../src/core/db.ts";
 import { createLogger } from "../src/core/logger.ts";
-import { formatChicago } from "../src/core/scheduler.ts";
+import { formatChicago, type HandlersByKind, runDueJobs } from "../src/core/scheduler.ts";
 import * as schema from "../src/core/schema.ts";
 
 import { announcementsModule } from "../src/announcements/index.ts";
@@ -24,6 +24,7 @@ const GUILD = "100000000000000009";
 const AUTHOR = "100000000000000020";
 const APPROVER = "100000000000000040";
 const BOT_REPLY = "100000000000000012";
+const OTHER_CHANNEL = "100000000000000011";
 const BOT = { id: "100000000000000099", username: "Hiumathy" };
 const MINUTE = 60_000;
 const GUILD_ROLES = [
@@ -171,14 +172,36 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
         fetch: async ({ message }: { message: string }) => (message === draftId ? draft : botReply),
       },
     };
+    const announcement = {
+      id: "100000000000000030",
+      url: `https://discord.com/channels/${GUILD}/${BULLETIN_CHANNEL}/100000000000000030`,
+    };
+    const bulletin = {
+      id: BULLETIN_CHANNEL,
+      isSendable: () => true,
+      send: mock(async (_options: unknown) => announcement),
+    };
     const logChannel = {
       id: LOG_CHANNEL,
       isSendable: () => true,
       send: mock(async (_options: unknown) => ({})),
     };
+    const earlierPost = {
+      id: "100000000000000031",
+      url: `https://discord.com/channels/${GUILD}/${OTHER_CHANNEL}/100000000000000031`,
+      edit: mock(async (_options: unknown) => earlierPost),
+    };
+    const other = {
+      id: OTHER_CHANNEL,
+      isSendable: () => true,
+      send: mock(async (_options: unknown) => earlierPost),
+      messages: { fetch: async () => earlierPost },
+    };
     const channels: Record<string, unknown> = {
       [SCREENING_CHANNEL]: screening,
+      [BULLETIN_CHANNEL]: bulletin,
       [LOG_CHANNEL]: logChannel,
+      [OTHER_CHANNEL]: other,
     };
     const fetchChannel = async (id: string) => channels[id] ?? null;
 
@@ -249,15 +272,60 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
         })
         .from(schema.scheduledJobs);
 
+    const run = (handlers: HandlersByKind, now: Date) =>
+      runDueJobs(database.db, handlers, now, logger, {
+        client: { user: BOT, channels: { fetch: fetchChannel } } as unknown as Client,
+        channelId: LOG_CHANNEL,
+      });
+
     return {
+      draftId,
+      draft,
+      bulletin,
+      other,
+      earlierPost,
       logChannel,
       botReply,
+      startBot,
+      modalSubmit,
       schedulePost,
       row,
       approvals,
       jobs,
+      run,
     };
   }
+
+  test("a post scheduled 5 minutes ahead goes out on time, even across a restart", async () => {
+    const { bulletin, startBot, schedulePost, row, approvals, run } = await setup();
+    const { text, runAt } = minutesAhead(5);
+
+    expect(await schedulePost(text)).toBe(
+      `Announcement scheduled for ${text} Central time in <#${BULLETIN_CHANNEL}>.`,
+    );
+
+    // The bot restarts before the post is due.
+    const { jobHandlers } = await startBot();
+    await run(jobHandlers, new Date(runAt.getTime() - MINUTE));
+    expect(bulletin.send).not.toHaveBeenCalled();
+
+    await run(jobHandlers, runAt);
+    await run(jobHandlers, new Date(runAt.getTime() + MINUTE));
+
+    expect(bulletin.send).toHaveBeenCalledTimes(1);
+    expect(bulletin.send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: `<@&${MEMBER_ROLE}> Meeting today`,
+        allowedMentions: { parse: [], roles: [MEMBER_ROLE] },
+      }),
+    );
+    expect(await row()).toMatchObject({
+      status: "published",
+      targetChannelId: BULLETIN_CHANNEL,
+      announcementMessageId: "100000000000000030",
+    });
+    expect(await approvals()).toEqual([{ actorId: APPROVER, action: "announcement.approve" }]);
+  });
 
   test("scheduling is logged as the approval, posted to the action log and shown on the prompt", async () => {
     const { logChannel, botReply, schedulePost, row, approvals, jobs } = await setup();
@@ -290,5 +358,154 @@ describe.skipIf(!hasTestDatabase)("scheduled posts (real Postgres)", () => {
     expect(replies.filter((r) => r.startsWith("Announcement scheduled"))).toHaveLength(1);
     expect(await jobs()).toHaveLength(1);
     expect(await approvals()).toHaveLength(1);
+  });
+
+  test("the draft's author cannot schedule it and nothing changes", async () => {
+    const { schedulePost, row, approvals, jobs } = await setup();
+
+    expect(await schedulePost(minutesAhead(5).text, AUTHOR)).toBe(
+      "You can't approve a draft you wrote.",
+    );
+
+    expect((await row())?.status).toBe("pending");
+    expect(await approvals()).toEqual([]);
+    expect(await jobs()).toEqual([]);
+  });
+
+  test("a scheduled draft cannot also be scheduled again", async () => {
+    const { schedulePost, jobs } = await setup();
+
+    await schedulePost(minutesAhead(5).text);
+    expect(await schedulePost(minutesAhead(20).text, "100000000000000041")).toBe(
+      `Already handled by <@${APPROVER}>`,
+    );
+    expect(await jobs()).toHaveLength(1);
+  });
+
+  test("a draft edited after it was scheduled is not posted", async () => {
+    const { draft, bulletin, startBot, schedulePost, row, run } = await setup();
+    const { text, runAt } = minutesAhead(5);
+    await schedulePost(text);
+
+    draft.editedTimestamp = Date.now() + 1;
+    const { jobHandlers } = await startBot();
+    await run(jobHandlers, runAt);
+
+    expect(bulletin.send).not.toHaveBeenCalled();
+    expect((await row())?.status).toBe("pending");
+  });
+
+  test("a draft edited while it is being scheduled is not posted", async () => {
+    const { draftId, draft, bulletin, startBot, modalSubmit, row, run } = await setup();
+    const { text, runAt } = minutesAhead(5);
+    const { client } = await startBot();
+    const { interaction, replied } = modalSubmit(text);
+    interaction.message = { createdTimestamp: Date.now() - MINUTE };
+    const { fetch } = interaction.channel.messages;
+    // The edit lands just after the review read the draft.
+    interaction.channel = {
+      ...interaction.channel,
+      messages: {
+        fetch: async (options: { message: string }) => {
+          const found = { ...(await fetch(options)) };
+          if (options.message === draftId) draft.editedTimestamp = Date.now();
+          return found as Awaited<ReturnType<typeof fetch>>;
+        },
+      },
+    };
+    client.emit("interactionCreate", interaction);
+    expect(await replied).toStartWith("Announcement scheduled");
+
+    const { jobHandlers } = await startBot();
+    await run(jobHandlers, runAt);
+
+    expect(bulletin.send).not.toHaveBeenCalled();
+    expect((await row())?.status).toBe("pending");
+  });
+
+  test("a draft published earlier and then edited can be scheduled, and updates its post", async () => {
+    const { draftId, bulletin, other, earlierPost, startBot, schedulePost, row, run } =
+      await setup();
+    await database.db
+      .update(schema.draftedAnnouncements)
+      .set({ announcementMessageId: earlierPost.id, targetChannelId: OTHER_CHANNEL })
+      .where(eq(schema.draftedAnnouncements.draftMessageId, draftId));
+    const { text, runAt } = minutesAhead(5);
+
+    expect(await schedulePost(text)).toBe(
+      `Announcement scheduled for ${text} Central time in <#${OTHER_CHANNEL}>.`,
+    );
+    const { jobHandlers } = await startBot();
+    await run(jobHandlers, runAt);
+
+    expect(earlierPost.edit).toHaveBeenCalledWith(
+      expect.objectContaining({ content: `<@&${MEMBER_ROLE}> Meeting today` }),
+    );
+    expect(other.send).not.toHaveBeenCalled();
+    expect(bulletin.send).not.toHaveBeenCalled();
+    expect(await row()).toMatchObject({ status: "published", targetChannelId: OTHER_CHANNEL });
+  });
+
+  test("a scheduled post that went out but could not be saved is reported at once", async () => {
+    const { bulletin, logChannel, startBot, schedulePost, row, run } = await setup();
+    const { text, runAt } = minutesAhead(5);
+    await schedulePost(text);
+    const id = (await row())?.id;
+    await database.db.execute(
+      sql.raw(`
+        CREATE FUNCTION fail_publish() RETURNS trigger AS $$
+        BEGIN
+          IF NEW.status = 'published' THEN RAISE EXCEPTION 'save failed'; END IF;
+          RETURN NEW;
+        END $$ LANGUAGE plpgsql`),
+    );
+    await database.db.execute(
+      sql.raw(`CREATE TRIGGER fail_publish BEFORE UPDATE ON drafted_announcements
+        FOR EACH ROW EXECUTE FUNCTION fail_publish()`),
+    );
+    try {
+      const { jobHandlers } = await startBot();
+      logChannel.send.mockClear();
+      await run(jobHandlers, runAt);
+    } finally {
+      await database.db.execute(sql.raw("DROP TRIGGER fail_publish ON drafted_announcements"));
+      await database.db.execute(sql.raw("DROP FUNCTION fail_publish()"));
+    }
+
+    expect(bulletin.send).toHaveBeenCalledTimes(1);
+    expect(logChannel.send).toHaveBeenCalledWith({
+      content: `Scheduled post #${id} went out but couldn't be saved; check it before approving it again.`,
+      allowedMentions: { parse: [] },
+    });
+    expect((await row())?.status).toBe("publishing");
+  });
+
+  test("a post with no recorded approver names nobody as its approver", async () => {
+    const { logChannel, botReply, startBot, schedulePost, run } = await setup();
+    const { text, runAt } = minutesAhead(5);
+    await schedulePost(text);
+    await database.db.delete(schema.actionLog);
+    logChannel.send.mockClear();
+    botReply.edit.mockClear();
+
+    const { jobHandlers } = await startBot();
+    await run(jobHandlers, runAt);
+
+    const [[logged]] = logChannel.send.mock.calls as unknown as [
+      [{ embeds: { toJSON(): unknown }[] }],
+    ];
+    expect(logged.embeds[0]?.toJSON()).toMatchObject({
+      description: `<@${AUTHOR}>’s message was published.`,
+    });
+    const [[edited]] = botReply.edit.mock.calls as unknown as [
+      [{ embeds: { toJSON(): unknown }[] }],
+    ];
+    const embed = edited.embeds[0]?.toJSON() as { fields: { name: string }[] } | undefined;
+    expect(embed?.fields.map((field) => field.name)).toEqual([
+      "Announcement",
+      "Submitted By",
+      "Posted To",
+    ]);
+    expect(JSON.stringify(embed)).not.toContain("unknown");
   });
 });

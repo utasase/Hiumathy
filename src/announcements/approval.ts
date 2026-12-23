@@ -266,6 +266,7 @@ export async function handleConfirmAnnouncement(
       draftMessage: review.draftMessage,
       channelId: selectedChannelId,
       approverId: interaction.user.id,
+      logApproval: true,
       prompt: { messages, id: botReplyId },
     });
     if (!outcome.posted) {
