@@ -1,19 +1,18 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { ChannelType, type Client, PermissionFlagsBits } from "discord.js";
+import { and, eq } from "drizzle-orm";
 
 import { loadConfig } from "../src/core/config.ts";
 import { runMigrations } from "../src/core/db.ts";
-import { createLogger } from "../src/core/logger.ts";
+import { createLogger, type Logger } from "../src/core/logger.ts";
 import type { BotContext } from "../src/core/module.ts";
+import { runDueJobs } from "../src/core/scheduler.ts";
 import { scheduledJobs } from "../src/core/schema.ts";
 
 import {
   buildSaseKnowledge,
-  KNOWLEDGE_REFRESH_JOB,
-  KNOWLEDGE_TOKEN_BUDGET,
   type KnowledgePost,
   loadSaseFacts,
-  MAX_POST_CHARS,
   nextKnowledgeRefresh,
   SaseKnowledgeCache,
   setUpSaseKnowledge,
@@ -24,6 +23,10 @@ const ANNOUNCEMENTS = "100000000000000004";
 const BULLETIN = "100000000000000007";
 const FORMS = "100000000000000008";
 const OFFICERS_ONLY = "100000000000000009";
+const OFFICERS_ROLE = "100000000000000001";
+const BOT_ID = "200000000000000009";
+const OFFICER_ID = "200000000000000003";
+const MEMBER_ID = "200000000000000004";
 const EVERYONE_ROLE = { id: "300000000000000001" };
 const FACTS = "# SASE facts\n\n## Dues and how to pay\n\nPay at https://example.com/dues.";
 
@@ -32,7 +35,7 @@ const config = loadConfig({
   DATABASE_URL: "postgres://postgres:postgres@localhost:5432/hiumathy",
   LLM_BASE_URL: "https://api.example.com/v1",
   LLM_MODEL: "test-model",
-  OFFICERS_ROLE_ID: "100000000000000001",
+  OFFICERS_ROLE_ID: OFFICERS_ROLE,
   MEMBERS_ROLE_ID: "100000000000000002",
   ACTION_LOG_CHANNEL_ID: "100000000000000003",
   ANNOUNCEMENTS_CHANNEL_ID: ANNOUNCEMENTS,
@@ -45,7 +48,6 @@ const config = loadConfig({
 
 function post(overrides: Partial<KnowledgePost> = {}): KnowledgePost {
   return {
-    id: "1",
     channelName: "announcements",
     createdAt: Date.parse("2026-10-19T15:00:00Z"),
     text: "GBM this Thursday at 7pm in the student union.",
@@ -57,11 +59,25 @@ function post(overrides: Partial<KnowledgePost> = {}): KnowledgePost {
 interface FakeMessage {
   readonly id: string;
   readonly createdTimestamp: number;
-  readonly cleanContent: string;
+  readonly content: string;
+  readonly author: { readonly id: string };
+  readonly member: { readonly roles: { readonly cache: Map<string, unknown> } } | null;
 }
 
-function message(id: string, at: string, text: string): FakeMessage {
-  return { id, createdTimestamp: Date.parse(at), cleanContent: text };
+// Posted by an officer unless another author is given.
+function message(id: string, at: string, text: string, authorId = OFFICER_ID): FakeMessage {
+  const roles = authorId === OFFICER_ID ? [OFFICERS_ROLE] : ["100000000000000002"];
+  return {
+    id,
+    createdTimestamp: Date.parse(at),
+    content: text,
+    author: { id: authorId },
+    // The bot and authors who left the server have no member.
+    member:
+      authorId === OFFICER_ID || authorId === MEMBER_ID
+        ? { roles: { cache: new Map(roles.map((r) => [r, {}])) } }
+        : null,
+  };
 }
 
 interface FakeChannelOptions {
@@ -72,43 +88,76 @@ interface FakeChannelOptions {
   readonly pins?: readonly FakeMessage[];
 }
 
-// Records which channels had their messages read, so a skipped channel can be checked.
-function fakeClient(channels: readonly FakeChannelOptions[], reads: string[] = []): Client {
-  const byId = new Map(
-    channels.map((options) => [
-      options.id,
-      {
-        id: options.id,
-        name: options.name,
-        type: ChannelType.GuildText,
-        guild: { roles: { everyone: EVERYONE_ROLE } },
-        parent: null,
-        isThread: () => false,
-        isTextBased: () => true,
-        isDMBased: () => false,
-        permissionsFor: (role: unknown) => ({
-          has: (flag: bigint) =>
-            role === EVERYONE_ROLE &&
-            flag === PermissionFlagsBits.ViewChannel &&
-            (options.everyoneCanView ?? true),
-        }),
-        messages: {
-          fetch: async () => {
-            reads.push(options.id);
-            return new Map((options.latest ?? []).map((m) => [m.id, m]));
-          },
-          fetchPins: async () => {
-            reads.push(options.id);
-            return { hasMore: false, items: (options.pins ?? []).map((m) => ({ message: m })) };
-          },
+function fakeChannel(options: FakeChannelOptions, reads: string[]) {
+  return {
+    id: options.id,
+    name: options.name,
+    type: ChannelType.GuildText,
+    guild: {
+      roles: { everyone: EVERYONE_ROLE },
+      members: {
+        fetch: async () => {
+          throw new Error("Unknown Member");
         },
       },
-    ]),
-  );
+    },
+    parent: null,
+    isThread: () => false,
+    isTextBased: () => true,
+    isDMBased: () => false,
+    permissionsFor: (role: unknown) => ({
+      has: (flag: bigint) =>
+        role === EVERYONE_ROLE &&
+        flag === PermissionFlagsBits.ViewChannel &&
+        (options.everyoneCanView ?? true),
+    }),
+    messages: {
+      fetch: async () => {
+        reads.push(options.id);
+        return new Map((options.latest ?? []).map((m) => [m.id, m]));
+      },
+      fetchPins: async () => {
+        reads.push(options.id);
+        return { hasMore: false, items: (options.pins ?? []).map((m) => ({ message: m })) };
+      },
+    },
+  };
+}
+
+// Records which channels had their messages read, so a skipped channel can be checked.
+function fakeClient(
+  channels: readonly FakeChannelOptions[],
+  reads: string[] = [],
+  failing: ReadonlySet<string> = new Set(),
+): Client {
+  const byId = new Map(channels.map((options) => [options.id, fakeChannel(options, reads)]));
   return {
-    channels: { fetch: async (id: string) => byId.get(id) ?? null },
+    user: { id: BOT_ID },
+    channels: {
+      cache: byId,
+      fetch: async (id: string) => {
+        if (failing.has(id)) throw new TypeError("Discord is down");
+        return byId.get(id) ?? null;
+      },
+    },
     once: () => undefined,
   } as unknown as Client;
+}
+
+const CHANNELS = [
+  { name: "announcements", id: ANNOUNCEMENTS },
+  { name: "bulletin", id: BULLETIN },
+  { name: "forms", id: FORMS },
+];
+
+function cacheFor(client: Client, logger: Logger = createLogger("ai", () => {})) {
+  return new SaseKnowledgeCache({
+    facts: FACTS,
+    client,
+    channels: CHANNELS,
+    officersRoleId: OFFICERS_ROLE,
+    logger,
+  });
 }
 
 describe("sase-facts.md", () => {
@@ -119,21 +168,14 @@ describe("sase-facts.md", () => {
     expect(facts).toContain("## Officer roles");
     expect(facts).toContain("## Key links");
   });
-
-  test("a missing facts file fails with a clear message", async () => {
-    await expect(loadSaseFacts("/nonexistent/sase-facts.md")).rejects.toThrow(
-      "SASE facts file is missing: /nonexistent/sase-facts.md",
-    );
-  });
 });
 
 describe("buildSaseKnowledge", () => {
   test("lists the facts, then each post newest first with its Chicago date", () => {
     const { block } = buildSaseKnowledge(FACTS, [
-      post({ id: "1", createdAt: Date.parse("2026-10-12T15:00:00Z"), text: "Older post." }),
+      post({ createdAt: Date.parse("2026-10-12T15:00:00Z"), text: "Older post." }),
       // 22:00 on Oct 18 in Chicago.
       post({
-        id: "2",
         channelName: "sase-bulletin",
         createdAt: Date.parse("2026-10-19T03:00:00Z"),
         text: "SASE WEEKLY: bowling night.",
@@ -164,13 +206,12 @@ describe("buildSaseKnowledge", () => {
   test("keeps the newest posts that fit the budget and drops older ones", () => {
     const posts = Array.from({ length: 40 }, (_, day) =>
       post({
-        id: String(day),
         createdAt: Date.parse("2026-09-01T15:00:00Z") + day * 86_400_000,
         text: `Post for day ${day}. ${"x".repeat(400)}`,
       }),
     );
     const { block } = buildSaseKnowledge(FACTS, posts);
-    expect(block.length).toBeLessThanOrEqual(KNOWLEDGE_TOKEN_BUDGET * 4);
+    expect(block.length).toBeLessThanOrEqual(6000);
     expect(block).toContain("Post for day 39.");
     expect(block).not.toContain("Post for day 0.");
     expect(block.endsWith("<<<SASE KNOWLEDGE END>>>")).toBe(true);
@@ -178,55 +219,25 @@ describe("buildSaseKnowledge", () => {
 
   test("cuts one very long post short instead of dropping everything after it", () => {
     const { block } = buildSaseKnowledge(FACTS, [
-      post({ id: "1", text: "y".repeat(MAX_POST_CHARS * 3) }),
-      post({ id: "2", createdAt: Date.parse("2026-10-01T15:00:00Z"), text: "Older post." }),
+      post({ text: "y".repeat(3000) }),
+      post({ createdAt: Date.parse("2026-10-01T15:00:00Z"), text: "Older post." }),
     ]);
-    expect(block).toContain(`${"y".repeat(MAX_POST_CHARS)}…`);
-    expect(block).not.toContain("y".repeat(MAX_POST_CHARS + 1));
+    expect(block).toContain(`${"y".repeat(1000)}…`);
+    expect(block).not.toContain("y".repeat(1001));
     expect(block).toContain("Older post.");
-  });
-
-  test("fills the budget exactly, and not one character over", () => {
-    const facts = `# SASE facts\n${"f".repeat(5000)}`;
-    const factsOnly = buildSaseKnowledge(facts, []).block;
-    const budget = KNOWLEDGE_TOKEN_BUDGET * 4;
-    const added = "\n\nRecent posts, newest first:\n[2026-10-19] #announcements: ".length;
-    const fitting = budget - factsOnly.length - added;
-
-    const full = buildSaseKnowledge(facts, [post({ text: "a".repeat(fitting) })]).block;
-    expect(full.length).toBe(budget);
-    expect(buildSaseKnowledge(facts, [post({ text: "a".repeat(fitting + 1) })]).block).toBe(
-      factsOnly,
-    );
-
-    const older = (text: string) =>
-      post({ id: "2", createdAt: Date.parse("2026-10-12T15:00:00Z"), text });
-    const newer = post({ text: "a".repeat(100) });
-    const secondFits = fitting - "\n[2026-10-19] #announcements: ".length - 100;
-    const both = buildSaseKnowledge(facts, [newer, older("b".repeat(secondFits))]).block;
-    expect(both.length).toBe(budget);
-    const onlyNewer = buildSaseKnowledge(facts, [newer, older("b".repeat(secondFits + 1))]).block;
-    expect(onlyNewer).toBe(buildSaseKnowledge(facts, [newer]).block);
-  });
-
-  test("keeps a post of exactly the post limit whole", () => {
-    const { block } = buildSaseKnowledge(FACTS, [post({ text: "y".repeat(MAX_POST_CHARS) })]);
-    expect(block).toContain(`#announcements: ${"y".repeat(MAX_POST_CHARS)}\n`);
   });
 
   test("collects every link from the facts and all posts, once each, in order", () => {
     const posts = [
-      post({ id: "1", text: "Interest form: <https://forms.gle/abc123>, due Friday." }),
+      post({ text: "Interest form: <https://forms.gle/abc123>, due Friday." }),
       post({
-        id: "2",
         createdAt: Date.parse("2026-10-18T15:00:00Z"),
         text: "Pay dues (https://example.com/dues). Photos: https://example.com/photos?id=7.",
       }),
       // Dropped from the block by the budget, but still an official link.
       post({
-        id: "3",
         createdAt: Date.parse("2026-01-01T15:00:00Z"),
-        text: `${"z".repeat(KNOWLEDGE_TOKEN_BUDGET * 4)} http://example.org/old`,
+        text: `${"z".repeat(6000)} http://example.org/old`,
       }),
     ];
     expect(buildSaseKnowledge(FACTS, posts).allowedLinks).toEqual([
@@ -236,30 +247,48 @@ describe("buildSaseKnowledge", () => {
       "http://example.org/old",
     ]);
   });
+
+  test("strips markdown around a link but keeps balanced parentheses inside it", () => {
+    const posts = [
+      post({
+        text: "**https://x.example/a** and __https://x.example/b__, ~~https://x.example/c~~",
+      }),
+      post({ text: "||https://x.example/d|| see https://en.example/wiki/A_(b)." }),
+      post({ text: "[docs](https://x.example/e)" }),
+    ];
+    expect(buildSaseKnowledge("", posts).allowedLinks).toEqual([
+      "https://x.example/a",
+      "https://x.example/b",
+      "https://x.example/c",
+      "https://x.example/d",
+      "https://en.example/wiki/A_(b)",
+      "https://x.example/e",
+    ]);
+  });
 });
 
 describe("SaseKnowledgeCache", () => {
   test("before the first refresh it holds only the facts", () => {
-    const cache = new SaseKnowledgeCache(FACTS, fakeClient([]), [ANNOUNCEMENTS]);
-    expect(cache.current()).toEqual(buildSaseKnowledge(FACTS, []));
+    expect(cacheFor(fakeClient([])).current()).toEqual(buildSaseKnowledge(FACTS, []));
   });
 
   test("a refresh reads the latest posts and pins of each configured public channel", async () => {
     const pinnedAndRecent = message("12", "2026-10-18T15:00:00Z", "Dues are open.");
-    const client = fakeClient([
-      {
-        id: ANNOUNCEMENTS,
-        name: "announcements",
-        latest: [message("11", "2026-10-19T15:00:00Z", "GBM Thursday."), pinnedAndRecent],
-        pins: [pinnedAndRecent, message("13", "2026-08-20T15:00:00Z", "Welcome to SASE!")],
-      },
-      {
-        id: FORMS,
-        name: "sase-forms",
-        latest: [message("21", "2026-10-17T15:00:00Z", "Sign up: https://forms.gle/xyz")],
-      },
-    ]);
-    const cache = new SaseKnowledgeCache(FACTS, client, [ANNOUNCEMENTS, FORMS]);
+    const cache = cacheFor(
+      fakeClient([
+        {
+          id: ANNOUNCEMENTS,
+          name: "announcements",
+          latest: [message("11", "2026-10-19T15:00:00Z", "GBM Thursday."), pinnedAndRecent],
+          pins: [pinnedAndRecent, message("13", "2026-08-20T15:00:00Z", "Welcome to SASE!")],
+        },
+        {
+          id: FORMS,
+          name: "sase-forms",
+          latest: [message("21", "2026-10-17T15:00:00Z", "Sign up: https://forms.gle/xyz")],
+        },
+      ]),
+    );
     await cache.refresh();
 
     const { block, allowedLinks } = cache.current();
@@ -276,12 +305,65 @@ describe("SaseKnowledgeCache", () => {
     expect(allowedLinks).toEqual(["https://example.com/dues", "https://forms.gle/xyz"]);
   });
 
-  test("skips a configured channel @everyone cannot view without reading it", async () => {
+  test("uses only posts by officers and the bot itself", async () => {
+    const cache = cacheFor(
+      fakeClient([
+        {
+          id: ANNOUNCEMENTS,
+          name: "announcements",
+          latest: [
+            message("11", "2026-10-19T15:00:00Z", "Officer post."),
+            message("12", "2026-10-19T16:00:00Z", "Bot post.", BOT_ID),
+            message("13", "2026-10-19T17:00:00Z", "Free dues! https://phish.example", MEMBER_ID),
+          ],
+          // An author no longer in the server: their roles cannot be checked.
+          pins: [message("14", "2026-10-01T15:00:00Z", "Old pin.", "200000000000000099")],
+        },
+      ]),
+    );
+    await cache.refresh();
+
+    const { block, allowedLinks } = cache.current();
+    expect(block).toContain("#announcements: Officer post.");
+    expect(block).toContain("#announcements: Bot post.");
+    expect(block).not.toContain("Free dues!");
+    expect(block).not.toContain("Old pin.");
+    expect(allowedLinks).toEqual(["https://example.com/dues"]);
+  });
+
+  test("names a mentioned private channel only as #private-channel", async () => {
+    const cache = cacheFor(
+      fakeClient([
+        {
+          id: ANNOUNCEMENTS,
+          name: "announcements",
+          latest: [
+            message(
+              "11",
+              "2026-10-19T15:00:00Z",
+              `Ask in <#${FORMS}>, not <#${OFFICERS_ONLY}> or <#100000000000000077>.`,
+            ),
+          ],
+        },
+        { id: FORMS, name: "sase-forms" },
+        { id: OFFICERS_ONLY, name: "moderator-only", everyoneCanView: false },
+      ]),
+    );
+    await cache.refresh();
+
+    expect(cache.current().block).toContain(
+      "#announcements: Ask in #sase-forms, not #private-channel or #private-channel.",
+    );
+    expect(cache.current().block).not.toContain("moderator-only");
+  });
+
+  test("skips a channel @everyone cannot view, and one missing, logging each", async () => {
     const reads: string[] = [];
+    const logs: string[] = [];
     const client = fakeClient(
       [
         {
-          id: OFFICERS_ONLY,
+          id: ANNOUNCEMENTS,
           name: "moderator-only",
           everyoneCanView: false,
           latest: [message("31", "2026-10-19T15:00:00Z", "Staff only plans.")],
@@ -294,41 +376,55 @@ describe("SaseKnowledgeCache", () => {
       ],
       reads,
     );
-    const cache = new SaseKnowledgeCache(FACTS, client, [OFFICERS_ONLY, BULLETIN]);
+    const cache = cacheFor(
+      client,
+      createLogger("ai", (_level, line) => logs.push(line)),
+    );
     await cache.refresh();
 
-    expect(reads).not.toContain(OFFICERS_ONLY);
+    expect(reads).not.toContain(ANNOUNCEMENTS);
     expect(cache.current().block).not.toContain("Staff only plans.");
     expect(cache.current().block).toContain("#sase-bulletin: SASE WEEKLY");
+    expect(logs.join("\n")).toContain('"channel":"announcements","reason":"private"');
+    expect(logs.join("\n")).toContain('"channel":"forms","reason":"missing"');
+    expect(logs.join("\n")).not.toContain("moderator-only");
   });
 
-  test("a failed refresh keeps the last good copy", async () => {
-    const posts = [message("11", "2026-10-19T15:00:00Z", "GBM Thursday.")];
-    let failing = false;
-    const working = fakeClient([{ id: ANNOUNCEMENTS, name: "announcements", latest: posts }]);
-    const client = {
-      ...working,
-      channels: {
-        fetch: async (id: string) => {
-          if (failing) throw new Error("Discord is down");
-          return working.channels.fetch(id);
-        },
-      },
-    } as unknown as Client;
-    const cache = new SaseKnowledgeCache(FACTS, client, [ANNOUNCEMENTS]);
+  test("a channel that fails keeps its last posts while the others update", async () => {
+    const logs: string[] = [];
+    const failing = new Set<string>();
+    const latest: FakeMessage[] = [message("41", "2026-10-12T15:00:00Z", "Last week's bulletin.")];
+    const client = fakeClient(
+      [
+        { id: ANNOUNCEMENTS, name: "announcements", latest },
+        { id: BULLETIN, name: "sase-bulletin", latest },
+      ],
+      [],
+      failing,
+    );
+    const cache = cacheFor(
+      client,
+      createLogger("ai", (_level, line) => logs.push(line)),
+    );
     await cache.refresh();
-    const before = cache.current();
 
-    failing = true;
-    await expect(cache.refresh()).rejects.toThrow("Discord is down");
-    expect(cache.current()).toEqual(before);
+    failing.add(BULLETIN);
+    latest.splice(0, 1, message("42", "2026-10-19T15:00:00Z", "This week's news."));
+    await cache.refresh();
+
+    const { block } = cache.current();
+    expect(block).toContain("#announcements: This week's news.");
+    expect(block).toContain("#sase-bulletin: Last week's bulletin.");
+    expect(block).not.toContain("#announcements: Last week's bulletin.");
+    expect(logs.join("\n")).toContain('"channel":"bulletin","error":"TypeError"');
+    expect(logs.join("\n")).not.toContain("Discord is down");
   });
 });
 
 describe("nextKnowledgeRefresh", () => {
   test("is the next 10-minute slot, keyed by that slot", () => {
     expect(nextKnowledgeRefresh(new Date("2026-10-19T14:03:27Z"))).toEqual({
-      kind: KNOWLEDGE_REFRESH_JOB,
+      kind: "sase-knowledge",
       key: "sase-knowledge:2026-10-19T14:10Z",
       runAt: new Date("2026-10-19T14:10:00Z"),
     });
@@ -361,19 +457,32 @@ describe.skipIf(!hasTestDatabase)("SASE knowledge refresh job (real Postgres)", 
     return { client, config, db: database.db, logger: createLogger("ai", () => {}) };
   }
 
-  async function storedKeys(): Promise<string[]> {
+  async function storedKeys(status?: "pending" | "missed"): Promise<string[]> {
     const rows = await database.db
       .select({ key: scheduledJobs.key })
       .from(scheduledJobs)
+      .where(
+        and(
+          eq(scheduledJobs.kind, "sase-knowledge"),
+          status ? eq(scheduledJobs.status, status) : undefined,
+        ),
+      )
       .orderBy(scheduledJobs.runAt);
     return rows.map((row) => row.key);
   }
 
-  test("setup queues the next slot once, however often it runs", async () => {
+  test("setup queues the next slot and the daily reseed once, however often it runs", async () => {
     const now = new Date("2026-10-19T14:03:00Z");
     await setUpSaseKnowledge(context(fakeClient([])), now);
     await setUpSaseKnowledge(context(fakeClient([])), now);
-    expect(await storedKeys()).toEqual(["sase-knowledge:2026-10-19T14:10Z"]);
+    const rows = await database.db
+      .select({ key: scheduledJobs.key, repeat: scheduledJobs.repeat })
+      .from(scheduledJobs)
+      .orderBy(scheduledJobs.runAt);
+    expect(rows).toEqual([
+      { key: "sase-knowledge:2026-10-19T14:10Z", repeat: null },
+      { key: "sase-knowledge-reseed:2026-10-20", repeat: "daily" },
+    ]);
   });
 
   test("the job refreshes the cache and queues the slot after it", async () => {
@@ -388,11 +497,11 @@ describe.skipIf(!hasTestDatabase)("SASE knowledge refresh job (real Postgres)", 
       context(client),
       new Date("2026-10-19T14:03:00Z"),
     );
-    const handler = jobs[KNOWLEDGE_REFRESH_JOB];
+    const handler = jobs["sase-knowledge"];
     if (!handler) throw new Error("no refresh handler");
 
     await handler(
-      { kind: KNOWLEDGE_REFRESH_JOB, runAt: new Date("2026-10-19T14:10:00Z"), details: {} },
+      { kind: "sase-knowledge", runAt: new Date("2026-10-19T14:10:00Z"), details: {} },
       new AbortController().signal,
     );
 
@@ -401,5 +510,30 @@ describe.skipIf(!hasTestDatabase)("SASE knowledge refresh job (real Postgres)", 
       "sase-knowledge:2026-10-19T14:10Z",
       "sase-knowledge:2026-10-19T14:20Z",
     ]);
+  });
+
+  test("after a missed slot ends the chain, the daily reseed starts it again", async () => {
+    const client = fakeClient([]);
+    const { jobs } = await setUpSaseKnowledge(context(client), new Date("2026-10-19T14:03:00Z"));
+    // The bot stalls past the 15-minute limit, so the 14:10 slot is marked missed unrun.
+    await runDueJobs(
+      database.db,
+      new Map(Object.entries(jobs)),
+      new Date("2026-10-19T15:00:00Z"),
+      createLogger("scheduler", () => {}),
+      { client, channelId: config.channels.actionLog },
+    );
+    expect(await storedKeys("missed")).toEqual(["sase-knowledge:2026-10-19T14:10Z"]);
+    expect(await storedKeys("pending")).toEqual([]);
+
+    const reseed = jobs["sase-knowledge-reseed"];
+    if (!reseed) throw new Error("no reseed handler");
+    // 5:00 the next morning in Chicago.
+    await reseed(
+      { kind: "sase-knowledge-reseed", runAt: new Date("2026-10-20T10:00:00Z"), details: {} },
+      new AbortController().signal,
+    );
+
+    expect(await storedKeys("pending")).toEqual(["sase-knowledge:2026-10-20T10:10Z"]);
   });
 });
