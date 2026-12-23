@@ -1,11 +1,18 @@
-// Thin Discord handlers for /register (#19); the steps are in register.ts.
+// Thin Discord handlers for /register (#19); the steps are in register.ts. Every customId ends
+// with the Discord user it was made for, so buttons and forms work after a restart.
 
 import {
+  ActionRowBuilder,
+  type ButtonInteraction,
   type ChatInputCommandInteraction,
   InteractionContextType,
   MessageFlags,
+  ModalBuilder,
+  type ModalSubmitInteraction,
   type RepliableInteraction,
   SlashCommandBuilder,
+  TextInputBuilder,
+  TextInputStyle,
 } from "discord.js";
 
 import { recordAction } from "../core/action_logger.ts";
@@ -14,10 +21,20 @@ import { errorType, type Logger } from "../core/logger.ts";
 import { memberRoleIds } from "../core/permissions.ts";
 import { chicagoDate } from "../core/scheduler.ts";
 
-import { answer, type Handler, safely } from "./interactions.ts";
-import { describeOutcome, membershipOf, type Reply, recordRoleNotGiven } from "./register.ts";
+import { answer, type Handler, notifyOfficers, safely } from "./interactions.ts";
+import {
+  type DescribedOutcome,
+  describeOutcome,
+  membershipOf,
+  type RegisterSettings,
+  type Reply,
+  recordRoleNotGiven,
+  startRegistration,
+} from "./register.ts";
 
 export const REGISTER_COMMAND_NAME = "register";
+// Forms are not routed by core; the module matches these itself.
+export const EMAIL_FORM_PREFIX = "registry:email-form:";
 
 const WHO_SHOULD_REGISTER =
   "SASE paid members: register to get the paid-member role and count for houses and points.";
@@ -30,7 +47,24 @@ export const registerCommand = new SlashCommandBuilder()
 export interface RegisterContext {
   readonly db: Database;
   readonly logger: Logger;
+  readonly settings: RegisterSettings;
   readonly paidMemberRoleId: string;
+  readonly actionLogChannelId: string;
+}
+
+const NOT_YOURS: Reply = { content: "This button isn't for you. Run /register to start your own." };
+
+// Buttons and forms work only for the member they were made for.
+function forOwner<I extends ButtonInteraction | ModalSubmitInteraction>(
+  handler: Handler<I, RegisterContext>,
+): Handler<I, RegisterContext> {
+  return safely(async (interaction, context) => {
+    if (interaction.customId.split(":").at(-1) !== interaction.user.id) {
+      await answer(interaction, NOT_YOURS);
+      return;
+    }
+    await handler(interaction, context);
+  });
 }
 
 // Gives the paid-member role. Whether it was given; a failure is logged.
@@ -124,5 +158,54 @@ export const handleRegisterCommand: Handler<ChatInputCommandInteraction, Registe
     } else {
       await answer(interaction, (await roleNotGiven(interaction, context)).reply);
     }
+  },
+);
+
+function form(customId: string, title: string, input: TextInputBuilder): ModalBuilder {
+  return new ModalBuilder()
+    .setCustomId(customId)
+    .setTitle(title)
+    .addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(input));
+}
+
+export const handleStartButton: Handler<ButtonInteraction, RegisterContext> = forOwner(
+  async (interaction) => {
+    const input = new TextInputBuilder()
+      .setCustomId("email")
+      .setLabel("Email you paid SASE dues with")
+      .setStyle(TextInputStyle.Short)
+      .setRequired(true);
+    await interaction.showModal(
+      form(`${EMAIL_FORM_PREFIX}${interaction.user.id}`, "Register as a SASE paid member", input),
+    );
+  },
+);
+
+// Tells officers when the outcome calls for it, then answers the member.
+async function respond(
+  interaction: ModalSubmitInteraction,
+  context: RegisterContext,
+  described: DescribedOutcome,
+): Promise<void> {
+  if (described.log) {
+    context.logger.error(described.log);
+  }
+  if (described.notice) {
+    await notifyOfficers(interaction, context, described.notice);
+  }
+  await answer(interaction, described.reply);
+}
+
+export const handleEmailForm: Handler<ModalSubmitInteraction, RegisterContext> = forOwner(
+  async (interaction, context) => {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const outcome = await startRegistration(
+      context.db,
+      context.settings,
+      interaction.user.id,
+      interaction.fields.getTextInputValue("email"),
+      new Date(),
+    );
+    await respond(interaction, context, describeOutcome(outcome, interaction.user.id));
   },
 );
