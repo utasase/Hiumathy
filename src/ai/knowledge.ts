@@ -20,7 +20,7 @@ const END_MARKER = "<<<SASE KNOWLEDGE END>>>";
 const POSTS_HEADING = "Recent posts, newest first:";
 const FACTS_PATH = fileURLToPath(new URL("./sase-facts.md", import.meta.url));
 
-const LINK_PATTERN = /https?:\/\/[^\s<>"'`]+/g;
+export const LINK_PATTERN = /https?:\/\/[^\s<>"'`]+/g;
 const TRAILING_MARKUP = /[*_~|.,;:!?]$/;
 
 export interface KnowledgePost {
@@ -51,7 +51,7 @@ function hasUnmatchedCloseParen(link: string): boolean {
 }
 
 // Strips markdown and punctuation that end a sentence.
-function trimLink(link: string): string {
+export function trimLink(link: string): string {
   let trimmed = link;
   while (TRAILING_MARKUP.test(trimmed) || hasUnmatchedCloseParen(trimmed)) {
     trimmed = trimmed.slice(0, -1);
