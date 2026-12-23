@@ -6,9 +6,11 @@ import { sql } from "drizzle-orm";
 import {
   bigint,
   bigserial,
+  boolean,
   check,
   date,
   index,
+  integer,
   jsonb,
   pgEnum,
   pgTable,
@@ -102,6 +104,19 @@ export const paidMembers = pgTable(
     ),
   ],
 );
+
+// The one-time code /register (#19) emailed to a Discord account, at most one per account. The
+// code and the email it was sent to are stored only as keyed hashes. An email that is not on the
+// paid list gets a row too, with `eligible` false, so checking a code never shows whether someone
+// paid. Rows are deleted once used, locked or seen expired; the #45 data cleanup deletes the rest.
+export const verificationCodes = pgTable("verification_codes", {
+  discordUserId: text("discord_user_id").primaryKey(),
+  emailHash: text("email_hash").notNull(),
+  codeHash: text("code_hash").notNull(),
+  eligible: boolean("eligible").notNull(),
+  wrongAttempts: integer("wrong_attempts").notNull().default(0),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+});
 
 // A Discord account linked to a paid member's email hash by /register. One account per member.
 // The #45 data cleanup deletes a link once no kept paid-member list has its email (normally a

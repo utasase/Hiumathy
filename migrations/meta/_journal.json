@@ -57,6 +57,13 @@
       "when": 1798045392734,
       "tag": "0007_registry_links",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1798045459898,
+      "tag": "0008_verification_codes",
+      "breakpoints": true
     }
   ]
 }

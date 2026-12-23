@@ -7,7 +7,13 @@ import { ANNOUNCEMENT_APPROVE_ACTION, count, postAction, recordAction } from "./
 import type { Database } from "./db.ts";
 import type { BotContext, ModuleSetup } from "./module.ts";
 import { chicagoDate, nextChicagoTime, schedule } from "./scheduler.ts";
-import { actionLog, draftedAnnouncements, paidMembers, registryLinks } from "./schema.ts";
+import {
+  actionLog,
+  draftedAnnouncements,
+  paidMembers,
+  registryLinks,
+  verificationCodes,
+} from "./schema.ts";
 
 export const DATA_CLEANUP_JOB = "data-cleanup";
 const CLEANUP_HOUR = 4;
@@ -18,6 +24,7 @@ export interface DeletedCounts {
   readonly actionLogEntries: number;
   readonly unpublishedDrafts: number;
   readonly paidMemberRows: number;
+  readonly expiredCodes: number;
   readonly registryLinks: number;
 }
 
@@ -99,6 +106,11 @@ export async function deleteExpiredData(
       .delete(paidMembers)
       .where(lt(paidMembers.schoolYear, lastSchoolYear(now)))
       .returning({ id: paidMembers.id });
+    // Used codes are deleted when used, so only expired ones are left.
+    const codes = await tx
+      .delete(verificationCodes)
+      .where(lte(verificationCodes.expiresAt, now))
+      .returning({ discordUserId: verificationCodes.discordUserId });
     // After the paid-member delete: lists are kept until a year after their school year ends,
     // so a link with no row left lapsed a year or more ago.
     const paidEmails = tx
@@ -115,6 +127,7 @@ export async function deleteExpiredData(
       actionLogEntries: entries.length,
       unpublishedDrafts: unpublished.length,
       paidMemberRows: members.length,
+      expiredCodes: codes.length,
       registryLinks: links.length,
     };
   });
@@ -126,6 +139,7 @@ function summarize(deleted: DeletedCounts): string {
     `${count(deleted.actionLogEntries, "action log entry", "action log entries")} older than 1 year`,
     `${count(deleted.unpublishedDrafts, "unpublished announcement draft", "unpublished announcement drafts")} older than 1 month`,
     `${count(deleted.paidMemberRows, "paid-member row", "paid-member rows")} from before last school year`,
+    count(deleted.expiredCodes, "expired one-time code", "expired one-time codes"),
     `${count(deleted.registryLinks, "registry link", "registry links")} with no paid-member row left`,
   ];
   const last = parts.pop();
