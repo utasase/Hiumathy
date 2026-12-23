@@ -102,3 +102,12 @@ export const paidMembers = pgTable(
     ),
   ],
 );
+
+// A Discord account linked to a paid member's email hash by /register. One account per member.
+// The #45 data cleanup deletes a link once no kept paid-member list has its email (normally a
+// year or more after the membership ends).
+export const registryLinks = pgTable("registry_links", {
+  discordUserId: text("discord_user_id").primaryKey(),
+  emailHash: text("email_hash").notNull().unique(),
+  linkedAt: timestamp("linked_at", { withTimezone: true }).defaultNow().notNull(),
+});

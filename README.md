@@ -38,7 +38,7 @@ Database tests run against real Postgres when `TEST_DATABASE_URL` is set (see `.
 
 These are the limits for member data the bot stores:
 
-- **Registry link** (Discord account to member): kept while the person is a member, deleted 1 year after their membership lapses.
+- **Registry link** (Discord account to member's email hash): kept while the person is a member, deleted once no kept paid-member list has their email (normally 1 year or more after their membership ends).
 - **Points history**: the current school year plus 1 past year.
 - **Attendance records**: 1 year.
 - **Action log**: 1 year.
@@ -46,7 +46,7 @@ These are the limits for member data the bot stores:
 - **Unpublished announcement drafts** (never published, or edited after publishing and not approved again): 1 month after they were created or last approved, whichever is later.
 - **Paid-member list** (names, with emails and MavIDs stored only as keyed hashes): the current school year plus 1 past year, for the renewal grace period.
 
-Every day at 4:00 AM (Chicago time) the bot deletes action log entries, announcement drafts and paid-member lists past these limits, records the run in the action log, and posts how many it deleted to the officers' action-log channel. It does not delete messages in that Discord channel. The other limits start applying when the features that store that data are added.
+Every day at 4:00 AM (Chicago time) the bot deletes action log entries, announcement drafts, paid-member lists and lapsed registry links past these limits, records the run in the action log, and posts how many it deleted to the officers' action-log channel. It does not delete messages in that Discord channel. The other limits start applying when the features that store that data are added.
 
 ## Layout
 
