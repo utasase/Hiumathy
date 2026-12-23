@@ -191,7 +191,7 @@ export function parsePaidMemberSheet(
   return { entries, undatedSemesterRows, rowsWithoutId, outsideSchoolYearRows };
 }
 
-function hashWith(key: CryptoKey, identifier: MemberIdentifier): Promise<string> {
+export function hashMemberId(key: CryptoKey, identifier: MemberIdentifier): Promise<string> {
   // Prefixed so an email and a MavID never hash alike.
   const value =
     "email" in identifier
@@ -200,25 +200,18 @@ function hashWith(key: CryptoKey, identifier: MemberIdentifier): Promise<string>
   return keyedHash(key, value);
 }
 
-async function hashMemberId(hashKey: string, identifier: MemberIdentifier): Promise<string> {
-  return hashWith(await importHashKey(hashKey), identifier);
-}
-
-// Whether the person had paid on `on`'s date in Chicago, by email or MavID.
-export async function isPaidMember(
-  db: Database,
-  hashKey: string,
-  identifier: MemberIdentifier,
-  on: Date,
-): Promise<boolean> {
-  const hash = await hashMemberId(hashKey, identifier);
-  const column = "email" in identifier ? paidMembers.emailHash : paidMembers.mavIdHash;
+// Whether the email, hashed with `hashMemberId`, had paid on `on`'s date in Chicago.
+export async function isPaidEmailHash(db: Database, emailHash: string, on: Date): Promise<boolean> {
   const day = chicagoDate(on);
   const [row] = await db
     .select({ id: paidMembers.id })
     .from(paidMembers)
     .where(
-      and(eq(column, hash), lte(paidMembers.coversFrom, day), gte(paidMembers.coversUntil, day)),
+      and(
+        eq(paidMembers.emailHash, emailHash),
+        lte(paidMembers.coversFrom, day),
+        gte(paidMembers.coversUntil, day),
+      ),
     )
     .limit(1);
   return row !== undefined;
@@ -257,8 +250,8 @@ async function replacePaidMembers(
   const rows = await Promise.all(
     entries.map(async (entry) => ({
       schoolYear: settings.schoolYear,
-      emailHash: entry.email ? await hashWith(key, { email: entry.email }) : null,
-      mavIdHash: entry.mavId ? await hashWith(key, { mavId: entry.mavId }) : null,
+      emailHash: entry.email ? await hashMemberId(key, { email: entry.email }) : null,
+      mavIdHash: entry.mavId ? await hashMemberId(key, { mavId: entry.mavId }) : null,
       name: entry.name,
       membership: entry.membership,
       paidOn: entry.paidOn,
