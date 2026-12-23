@@ -1,7 +1,7 @@
 // The paid-member list (#18): read daily from this school year's Google Sheet, stored with emails
 // and MavIDs only as keyed hashes, and looked up by /register (#19).
 
-import { and, eq, gte, lte } from "drizzle-orm";
+import { and, asc, eq, gte, lte } from "drizzle-orm";
 
 import { count, postAction, recordAction } from "../core/action_logger.ts";
 import type { PaidMembersConfig } from "../core/config.ts";
@@ -215,6 +215,26 @@ export async function isPaidEmailHash(db: Database, emailHash: string, on: Date)
     )
     .limit(1);
   return row !== undefined;
+}
+
+// Discord's longest nickname.
+const MAX_NICKNAME_LENGTH = 32;
+
+// The first word of the member's name on the school year's list, for their nickname. The lowest
+// row ID wins if the sheet lists the email twice.
+export async function paidMemberFirstName(
+  db: Database,
+  emailHash: string,
+  schoolYear: string,
+): Promise<string | null> {
+  const [row] = await db
+    .select({ name: paidMembers.name })
+    .from(paidMembers)
+    .where(and(eq(paidMembers.emailHash, emailHash), eq(paidMembers.schoolYear, schoolYear)))
+    .orderBy(asc(paidMembers.id))
+    .limit(1);
+  const first = row?.name.trim().split(/\s+/)[0];
+  return first ? first.slice(0, MAX_NICKNAME_LENGTH) : null;
 }
 
 interface SavedCounts {
