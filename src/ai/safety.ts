@@ -1,11 +1,8 @@
-import { BLOCKED_WORDS } from "./blocked-words.ts";
 import { removeUnknownLinks } from "./links.ts";
 
 const DISCORD_MESSAGE_LIMIT = 2000;
 // How far back from the cut a space may be and still be cut at.
 const WORD_CUT_WINDOW = 100;
-const REFUSAL = "Not saying that.";
-const BLOCKED_WORD_PATTERN = new RegExp(`\\b(?:${BLOCKED_WORDS.join("|")})\\b`, "i");
 const MASS_MENTION = /@(everyone|here)\b/g;
 const ROLE_MENTION = /( ?)<@&\d+>/g;
 
@@ -24,19 +21,6 @@ function stripMentions(text: string): string {
         whole[offset + match.length] === " " ? "" : space,
       ),
   );
-}
-
-/**
- * Compares on a copy with NFKC applied, invisible format characters removed and the markdown
- * characters `*_~|` read as spaces, so `_word_` or a zero-width split still match. Lookalike
- * letters from other scripts, such as Cyrillic, are not caught.
- */
-function hasBlockedWord(text: string): boolean {
-  const normalized = text
-    .normalize("NFKC")
-    .replace(/\p{Cf}/gu, "")
-    .replace(/[*_~|]/g, " ");
-  return BLOCKED_WORD_PATTERN.test(normalized);
 }
 
 // Counts UTF-16 units like Discord's limit, but never splits an emoji. Prefers a nearby space.
@@ -59,6 +43,5 @@ export function safeAnswer(answer: string, allowedLinks: readonly string[]): str
   const text = untilStable(stripMentions(answer), (current) =>
     removeUnknownLinks(current, allowedLinks),
   ).trim();
-  const posted = cutToLimit(text);
-  return hasBlockedWord(text) || hasBlockedWord(posted) ? REFUSAL : posted;
+  return cutToLimit(text);
 }

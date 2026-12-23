@@ -3,7 +3,6 @@ import { describe, expect, test } from "bun:test";
 import { safeAnswer } from "../src/ai/safety.ts";
 
 const ALLOWED = ["https://example.com/dues", "https://forms.gle/xyz", "https://discord.gg/sase"];
-const REFUSAL = "Not saying that.";
 
 describe("safeAnswer links", () => {
   test("removes a link that is not on the allowed list", () => {
@@ -47,39 +46,6 @@ describe("safeAnswer links", () => {
 
   test("removes a link put back together by stripping a role mention", () => {
     expect(safeAnswer("Pay at https:<@&1>//evil.example/login", ALLOWED)).toBe("Pay at");
-  });
-});
-
-describe("safeAnswer blocked words", () => {
-  test("replaces the whole answer when it contains a blocked word", () => {
-    expect(safeAnswer("Sure, you GOOK, dues are $20.", ALLOWED)).toBe(REFUSAL);
-  });
-
-  test("matches blocked words as whole words only", () => {
-    expect(safeAnswer("Spicy food at the gookie stand.", ALLOWED)).toBe(
-      "Spicy food at the gookie stand.",
-    );
-  });
-
-  test("catches a blocked word put back together by stripping a role mention", () => {
-    expect(safeAnswer("go<@&1>ok", ALLOWED)).toBe(REFUSAL);
-  });
-
-  test("catches a blocked word wrapped in markdown", () => {
-    expect(safeAnswer("you _gook_", ALLOWED)).toBe(REFUSAL);
-    expect(safeAnswer("you __gook__", ALLOWED)).toBe(REFUSAL);
-  });
-
-  test("catches a blocked word split by an invisible character", () => {
-    expect(safeAnswer("you nig\u200bger", ALLOWED)).toBe(REFUSAL);
-  });
-
-  test("checks the text after the cut", () => {
-    expect(safeAnswer(`${"-".repeat(1995)}spicy!`, ALLOWED)).toBe(REFUSAL);
-  });
-
-  test("a cut inside a longer word does not become a blocked word", () => {
-    expect(safeAnswer(`${"x".repeat(1995)}spicy food`, ALLOWED)).toBe(`${"x".repeat(1995)}spic…`);
   });
 });
 
