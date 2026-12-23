@@ -31,7 +31,8 @@ export type RegisterOutcome =
         | "email_failed"
         | "code_expired"
         | "too_many_wrong_codes"
-        | "no_code";
+        | "no_code"
+        | "role_not_given";
     }
   // Which limit refused its first send of the day, so officers hear of each once; null after.
   | { readonly kind: "code_limit"; readonly firstRefusal: "account" | "address" | null }
@@ -104,6 +105,12 @@ const OUTCOMES: { readonly [K in OutcomeKind]: OutcomeInfo<K> } = {
   },
   linked: {
     reply: () => ({ content: "You're registered! You now have the SASE paid-member role." }),
+  },
+  role_not_given: {
+    reply: () => ({
+      content: "You're registered, but I couldn't give you the paid-member role. Press Get help.",
+      buttons: ["help"],
+    }),
   },
   wrong_code: {
     reply: ({ triesLeft }) => ({
@@ -179,12 +186,22 @@ async function settle<K extends OutcomeKind>(
   return outcome;
 }
 
-type Membership =
+// After a link, when Discord refused the paid-member role.
+export function recordRoleNotGiven(db: Database, discordUserId: string): Promise<RegisterOutcome> {
+  const outcome: RegisterOutcome = { kind: "role_not_given" };
+  return settle(db, discordUserId, outcome);
+}
+
+export type Membership =
   | { readonly status: "not_linked" }
   | { readonly status: "active" | "lapsed"; readonly linkedAt: Date };
 
 // A linked account is active only while its email is on the paid list for today.
-async function membershipOf(db: Database, discordUserId: string, now: Date): Promise<Membership> {
+export async function membershipOf(
+  db: Database,
+  discordUserId: string,
+  now: Date,
+): Promise<Membership> {
   const link = await findLink(db, discordUserId);
   if (!link) {
     return { status: "not_linked" };
