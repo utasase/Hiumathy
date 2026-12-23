@@ -1,5 +1,5 @@
-// The approval flow's shared helpers: reading custom IDs, checking officers, and preparing a
-// draft's text.
+// The approval flow's shared steps: reading drafts, checking an approval, and publishing a
+// claimed draft.
 
 import {
   type ActionRowBuilder,
@@ -7,16 +7,27 @@ import {
   type ButtonInteraction,
   type ChannelSelectMenuBuilder,
   type ChannelSelectMenuInteraction,
+  type Client,
+  type Message,
   type MessageContextMenuCommandInteraction,
   MessageFlags,
+  type MessageManager,
   type Role,
 } from "discord.js";
 import { and, desc, eq } from "drizzle-orm";
 
-import { ANNOUNCEMENT_APPROVE_ACTION } from "../core/action_logger.ts";
+import { ANNOUNCEMENT_APPROVE_ACTION, postAction, recordAction } from "../core/action_logger.ts";
 import type { Database } from "../core/db.ts";
-import { isOfficer, memberRoleIds } from "../core/permissions.ts";
+import { errorType, type Logger } from "../core/logger.ts";
+import { isCredited, isOfficer, memberRoleIds } from "../core/permissions.ts";
 import { actionLog, draftedAnnouncements } from "../core/schema.ts";
+
+import {
+  buildApprovalRow,
+  buildPublishedLogEmbed,
+  buildStatusEmbed,
+  type DraftStatus,
+} from "./builders.ts";
 
 // #region Constants
 
@@ -36,7 +47,11 @@ export const MESSAGES = {
 
 // #region Types
 
+export type DraftRow = typeof draftedAnnouncements.$inferSelect;
+
 type OfficerInteraction = ButtonInteraction | ChannelSelectMenuInteraction;
+
+type ReviewInteraction = ButtonInteraction;
 
 type IdTuples = { 1: [string]; 2: [string, string]; 3: [string, string, string] };
 
@@ -91,10 +106,7 @@ export async function authorizeOfficer<N extends keyof IdTuples>(
   return ids;
 }
 
-export async function lastApproverId(
-  db: Database,
-  draftRowId: number,
-): Promise<string | undefined> {
+async function lastApproverId(db: Database, draftRowId: number): Promise<string | undefined> {
   const [entry] = await db
     .select({ actorId: actionLog.actorId })
     .from(actionLog)
@@ -107,6 +119,19 @@ export async function lastApproverId(
     .orderBy(desc(actionLog.id))
     .limit(1);
   return entry?.actorId;
+}
+
+// Runs steps that must not stop each other, e.g. the action-log post and the prompt edit.
+async function settleFollowUps(
+  logger: Logger,
+  label: string,
+  steps: readonly Promise<unknown>[],
+): Promise<void> {
+  for (const result of await Promise.allSettled(steps)) {
+    if (result.status === "rejected") {
+      logger.error(label, { error: errorType(result.reason) });
+    }
+  }
 }
 
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -141,5 +166,234 @@ export function prepareAnnouncement(
 }
 
 // #endregion
+
+// #region Approving and publishing
+
+interface ReviewedDraft {
+  readonly current: DraftRow;
+  readonly draftMessage: Message;
+}
+
+// The checks before any approval. Returns the reply refusing it, or the draft to approve.
+async function reviewDraft(
+  db: Database,
+  request: {
+    readonly draftMessageId: string;
+    readonly approverId: string;
+    readonly messages: MessageManager;
+    readonly reviewStartedAt: number;
+  },
+): Promise<ReviewedDraft | string> {
+  const { draftMessageId } = request;
+  const [current] = await db.select().from(draftedAnnouncements).where(byDraft(draftMessageId));
+  if (!current) return MESSAGES.invalidInteraction;
+  if (isCredited(request.approverId, [current.authorId])) return MESSAGES.ownDraft;
+
+  const draftMessage = await request.messages.fetch({ message: draftMessageId, force: true });
+  if ((draftMessage.editedTimestamp ?? 0) > request.reviewStartedAt) {
+    return "The draft changed during review. Click Approve again.";
+  }
+  return { current, draftMessage };
+}
+
+// Edits the officer's ephemeral prompt in place.
+export const finishWith =
+  (interaction: ReviewInteraction) =>
+  (content: string): Promise<unknown> =>
+    interaction.editReply({ content, components: [], allowedMentions: { parse: [] } });
+
+// The opening of every approval, once the officer is authorized: defers, then reviews the draft.
+// Replies and returns undefined when the draft cannot be approved.
+export async function openReview(
+  interaction: ReviewInteraction,
+  db: Database,
+  draftMessageId: string,
+): Promise<
+  | {
+      readonly review: ReviewedDraft;
+      readonly messages: MessageManager;
+      readonly reviewStartedAt: number;
+    }
+  | undefined
+> {
+  const reviewStartedAt = interaction.message.createdTimestamp;
+  if (!interaction.channel) {
+    await replyEphemeral(interaction, { content: MESSAGES.invalidInteraction });
+    return undefined;
+  }
+  const { messages } = interaction.channel;
+  await interaction.deferUpdate();
+
+  const review = await reviewDraft(db, {
+    draftMessageId,
+    approverId: interaction.user.id,
+    messages,
+    reviewStartedAt,
+  });
+  if (typeof review === "string") {
+    await finishWith(interaction)(review);
+    return undefined;
+  }
+  return { review, messages, reviewStartedAt };
+}
+
+// The reply to an officer whose approval lost to another.
+export async function alreadyHandledReply(db: Database, draftRowId: number): Promise<string> {
+  const approverId = await lastApproverId(db, draftRowId);
+  return approverId
+    ? `Already handled by <@${approverId}>`
+    : "This draft is already published or being published.";
+}
+
+// The announcement went out, but marking the draft published failed: never retry it.
+export class PostedButNotSavedError extends Error {
+  constructor(cause: unknown) {
+    super("Posted, but saving the published status failed", { cause });
+  }
+}
+
+type PublishRequest = {
+  readonly approverId: string;
+  readonly client: Client;
+  readonly db: Database;
+  readonly logger: Logger;
+  readonly actionLogChannelId: string;
+  // Already claimed as `publishing` by the caller.
+  readonly draft: DraftRow;
+  readonly draftMessage: Message;
+  // Where to post when the draft has no earlier announcement to update.
+  readonly channelId: string;
+  readonly prompt: { readonly messages: MessageManager; readonly id: string };
+};
+
+type PublishOutcome =
+  | { readonly posted: true; readonly targetChannelId: string }
+  | { readonly posted: false; readonly reason: string };
+
+// Posts a claimed draft, or updates its earlier announcement, and marks it published. A refusal or
+// an error before posting leaves the draft for the caller to reset; after posting, errors are
+// PostedButNotSavedError.
+export async function publishDraft(request: PublishRequest): Promise<PublishOutcome> {
+  const { client, db, logger, draft, draftMessage, prompt } = request;
+  if (!client.user) {
+    throw new Error("The Discord client is not ready");
+  }
+
+  const { content, roles } = prepareAnnouncement(
+    draftMessage.content,
+    client.user,
+    draftMessage.guild?.roles.cache.values() ?? [],
+  );
+
+  const targetChannelId = draft.targetChannelId ?? request.channelId;
+  const targetChannel = await client.channels.fetch(targetChannelId);
+  if (!targetChannel?.isSendable()) {
+    return { posted: false, reason: MESSAGES.invalidChannel };
+  }
+
+  const files = [...draftMessage.attachments.values()].map((att) => att.url);
+  if (!content && files.length === 0) {
+    return { posted: false, reason: "The draft message has no content to post." };
+  }
+
+  let announcement: Message;
+  if (draft.announcementMessageId) {
+    const previous = await targetChannel.messages.fetch(draft.announcementMessageId);
+    announcement = await previous.edit({
+      content,
+      files,
+      attachments: [],
+      allowedMentions: { parse: [] },
+    });
+  } else {
+    announcement = await targetChannel.send({
+      content,
+      files,
+      nonce: draft.draftMessageId,
+      enforceNonce: true,
+      allowedMentions: { parse: [], roles },
+    });
+  }
+
+  try {
+    // A published draft always has its approval logged.
+    await db.transaction(async (tx) => {
+      await tx
+        .update(draftedAnnouncements)
+        .set({
+          status: "published",
+          announcementMessageId: announcement.id,
+          targetChannelId,
+          botMessageId: prompt.id,
+        })
+        .where(byDraft(draft.draftMessageId));
+      await recordAction(tx, {
+        actorId: request.approverId,
+        action: ANNOUNCEMENT_APPROVE_ACTION,
+        targetId: String(draft.id),
+      });
+    });
+  } catch (error) {
+    throw new PostedButNotSavedError(error);
+  }
+
+  await settleFollowUps(logger, "Published, but a follow-up step failed", [
+    postAction(client, request.actionLogChannelId, {
+      embeds: [
+        buildPublishedLogEmbed({
+          authorId: draft.authorId,
+          approverId: request.approverId,
+          targetChannelId,
+          messageUrl: announcement.url,
+        }),
+      ],
+    }),
+    showStatus(prompt.messages, prompt.id, {
+      state: "published",
+      draftId: draft.draftMessageId,
+      authorId: draft.authorId,
+      approverId: request.approverId,
+      targetChannelId,
+      announcementUrl: announcement.url,
+    }),
+  ]);
+
+  return { posted: true, targetChannelId };
+}
+
+// Replaces a draft's prompt with its new status, without buttons.
+export async function showStatus(
+  messages: MessageManager,
+  promptId: string,
+  status: DraftStatus,
+): Promise<void> {
+  const prompt = await messages.fetch({ message: promptId, force: true });
+  await prompt.edit({
+    content: null,
+    embeds: [buildStatusEmbed(status)],
+    components: [],
+    allowedMentions: { parse: [] },
+  });
+}
+
+// Shows a draft's prompt as pending again, with its Approve button.
+export async function showPendingPrompt(prompt: Message, draft: DraftRow): Promise<void> {
+  const announcementUrl =
+    prompt.guildId && draft.targetChannelId && draft.announcementMessageId
+      ? `https://discord.com/channels/${prompt.guildId}/${draft.targetChannelId}/${draft.announcementMessageId}`
+      : undefined;
+  await prompt.edit({
+    embeds: [
+      buildStatusEmbed({
+        state: "pending",
+        draftId: draft.draftMessageId,
+        authorId: draft.authorId,
+        announcementUrl,
+      }),
+    ],
+    components: [buildApprovalRow(draft.draftMessageId)],
+    allowedMentions: { parse: [] },
+  });
+}
 
 // #endregion

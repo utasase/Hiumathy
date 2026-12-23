@@ -11,27 +11,25 @@ import {
 } from "discord.js";
 import { and, eq } from "drizzle-orm";
 
-import { ANNOUNCEMENT_APPROVE_ACTION, postAction, recordAction } from "../core/action_logger.ts";
 import type { Database } from "../core/db.ts";
 import type { Logger } from "../core/logger.ts";
-import { isCredited, isOfficer, memberRoleIds } from "../core/permissions.ts";
+import { isOfficer, memberRoleIds } from "../core/permissions.ts";
 import { draftedAnnouncements } from "../core/schema.ts";
 
-import {
-  APPROVAL_BUTTON_PREFIX,
-  buildApprovalRow,
-  buildPublishedLogEmbed,
-  buildStatusEmbed,
-} from "./builders.ts";
+import { APPROVAL_BUTTON_PREFIX, buildApprovalRow, buildStatusEmbed } from "./builders.ts";
 import { SUBMIT_DRAFT_COMMAND_NAME } from "./command.ts";
 import {
+  alreadyHandledReply,
   authorizeOfficer,
   byDraft,
+  finishWith,
   isDiscordId,
-  lastApproverId,
   MESSAGES,
-  prepareAnnouncement,
+  openReview,
+  PostedButNotSavedError,
+  publishDraft,
   replyEphemeral,
+  showPendingPrompt,
 } from "./drafts.ts";
 
 // #region Constants
@@ -43,6 +41,7 @@ export const CANCEL_BUTTON_PREFIX = "announcement:cancel:";
 // #endregion
 
 // #region Helpers
+
 function getAnnouncementUrl(embeds: Message["embeds"]): string | undefined {
   const field = embeds.flatMap((e) => e.fields ?? []).find((f) => f.name === "Announcement");
   return field?.value.match(/https:\/\/discord\.com\/channels\/\d+\/\d+\/\d+/)?.[0];
@@ -145,18 +144,7 @@ export async function handleDraftEdited(
   if (editedTimestamp <= (prompt.editedTimestamp ?? prompt.createdTimestamp)) return false;
 
   await db.update(draftedAnnouncements).set({ status: "pending" }).where(byDraft(draft.id));
-  await prompt.edit({
-    embeds: [
-      buildStatusEmbed({
-        state: "pending",
-        draftId: draft.id,
-        authorId: draft.author.id,
-        announcementUrl: getAnnouncementUrl(prompt.embeds),
-      }),
-    ],
-    components: [buildApprovalRow(draft.id)],
-    allowedMentions: { parse: [] },
-  });
+  await showPendingPrompt(prompt, row);
   return true;
 }
 
@@ -228,30 +216,15 @@ export async function handleConfirmAnnouncement(
   const ids = await authorizeOfficer(interaction, CONFIRM_BUTTON_PREFIX, officerRoleId, 3);
   if (!ids) return;
 
-  if (!interaction.channel) {
-    await replyEphemeral(interaction, { content: MESSAGES.invalidInteraction });
-    return;
-  }
-
   const [draftMessageId, selectedChannelId, botReplyId] = ids;
-  const reviewStartedAt = interaction.message.createdTimestamp;
-
-  const { messages } = interaction.channel;
-  const finish = (content: string) => interaction.editReply({ content, components: [] });
-  await interaction.deferUpdate();
+  const finish = finishWith(interaction);
 
   let claimed = false;
   let posted = false;
   try {
-    const [current] = await db.select().from(draftedAnnouncements).where(byDraft(draftMessageId));
-    if (!current) {
-      await finish(MESSAGES.invalidInteraction);
-      return;
-    }
-    if (isCredited(interaction.user.id, [current.authorId])) {
-      await finish(MESSAGES.ownDraft);
-      return;
-    }
+    const opened = await openReview(interaction, db, draftMessageId);
+    if (!opened) return;
+    const { review, messages } = opened;
 
     // Only one caller can move a draft from pending to publishing.
     const [draft] = await db
@@ -259,123 +232,32 @@ export async function handleConfirmAnnouncement(
       .set({ status: "publishing" })
       .where(and(byDraft(draftMessageId), eq(draftedAnnouncements.status, "pending")))
       .returning();
-
     if (!draft) {
-      const approverId = await lastApproverId(db, current.id);
-      await interaction.editReply({
-        content: approverId
-          ? `Already handled by <@${approverId}>`
-          : "This draft is already published or being published.",
-        components: [],
-        allowedMentions: { parse: [] },
-      });
+      await finish(await alreadyHandledReply(db, review.current.id));
       return;
     }
     claimed = true;
 
-    const botReply = await messages.fetch({ message: botReplyId, force: true });
-    const draftMessage = await messages.fetch({ message: draftMessageId, force: true });
-    if ((draftMessage.editedTimestamp ?? 0) > reviewStartedAt) {
-      await finish("The draft changed during review. Click Approve again.");
+    const outcome = await publishDraft({
+      client: interaction.client,
+      db,
+      logger,
+      actionLogChannelId,
+      draft,
+      draftMessage: review.draftMessage,
+      channelId: selectedChannelId,
+      approverId: interaction.user.id,
+      prompt: { messages, id: botReplyId },
+    });
+    if (!outcome.posted) {
+      await finish(outcome.reason);
       return;
-    }
-
-    const { content, roles } = prepareAnnouncement(
-      draftMessage.content,
-      interaction.client.user,
-      draftMessage.guild?.roles.cache.values() ?? [],
-    );
-
-    const targetChannelId = draft.targetChannelId ?? selectedChannelId;
-    const targetChannel = await interaction.client.channels.fetch(targetChannelId);
-    if (!targetChannel?.isSendable()) {
-      await finish(MESSAGES.invalidChannel);
-      return;
-    }
-
-    const files = [...draftMessage.attachments.values()].map((att) => att.url);
-    if (!content && files.length === 0) {
-      await finish("The draft message has no content to post.");
-      return;
-    }
-
-    let announcement: Message;
-    if (draft.announcementMessageId) {
-      const previous = await targetChannel.messages.fetch(draft.announcementMessageId);
-      announcement = await previous.edit({
-        content,
-        files,
-        attachments: [],
-        allowedMentions: { parse: [] },
-      });
-    } else {
-      announcement = await targetChannel.send({
-        content,
-        files,
-        nonce: draftMessageId,
-        enforceNonce: true,
-        allowedMentions: { parse: [], roles },
-      });
     }
     posted = true; // From here on, never reset to pending.
 
-    // A published draft always has its approval logged.
-    await db.transaction(async (tx) => {
-      await tx
-        .update(draftedAnnouncements)
-        .set({
-          status: "published",
-          announcementMessageId: announcement.id,
-          targetChannelId,
-          botMessageId: botReplyId,
-        })
-        .where(byDraft(draftMessageId));
-      await recordAction(tx, {
-        actorId: interaction.user.id,
-        action: ANNOUNCEMENT_APPROVE_ACTION,
-        targetId: String(draft.id),
-      });
-    });
-
-    // Each follow-up is separate, so one failing doesn't skip the others.
-    const followUps = await Promise.allSettled([
-      postAction(interaction.client, actionLogChannelId, {
-        embeds: [
-          buildPublishedLogEmbed({
-            authorId: draft.authorId,
-            approverId: interaction.user.id,
-            targetChannelId,
-            messageUrl: announcement.url,
-          }),
-        ],
-      }),
-      (async () =>
-        botReply.edit({
-          content: null,
-          embeds: [
-            buildStatusEmbed({
-              state: "published",
-              draftId: draftMessageId,
-              authorId: draft.authorId,
-              approverId: interaction.user.id,
-              targetChannelId,
-              announcementUrl: announcement.url,
-            }),
-          ],
-          components: [],
-          allowedMentions: { parse: [] },
-        }))(),
-    ]);
-    for (const result of followUps) {
-      if (result.status === "rejected") {
-        logger.error("Published, but a follow-up step failed", {
-          error: result.reason instanceof Error ? result.reason.message : String(result.reason),
-        });
-      }
-    }
-
-    await finish(`Announcement successfully published to <#${targetChannelId}>!`);
+    await finish(`Announcement successfully published to <#${outcome.targetChannelId}>!`);
   } catch (error) {
+    posted ||= error instanceof PostedButNotSavedError;
     logger.error("Failed to publish announcement", {
       error: error instanceof Error ? error.message : String(error),
     });
