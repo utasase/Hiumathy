@@ -19,6 +19,7 @@ import {
 } from "./approval.ts";
 import { APPROVAL_BUTTON_PREFIX } from "./builders.ts";
 import { submitDraftCommand } from "./command.ts";
+import { handleScheduleButton, SCHEDULE_BUTTON_PREFIX } from "./scheduled.ts";
 
 const MIN_DRAFT_LENGTH: number = 200;
 
@@ -95,6 +96,8 @@ export const announcementsModule: BotModule = {
             config.channels.actionLog,
           ),
         [CANCEL_BUTTON_PREFIX]: handleCancelAnnouncement,
+        [SCHEDULE_BUTTON_PREFIX]: (interaction) =>
+          handleScheduleButton(interaction, officersRoleId),
       },
       menus: {
         [CHANNEL_SELECT_PREFIX]: async (interaction) => {
