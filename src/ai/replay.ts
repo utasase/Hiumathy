@@ -5,6 +5,7 @@
 
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { parseArgs } from "node:util";
 
 import { loadLlmConfig } from "../core/config.ts";
 import { createLogger } from "../core/logger.ts";
@@ -26,13 +27,18 @@ export const MOMENT_COUNT = 20;
 
 const CHAT_MESSAGE_TYPES = new Set(["Default", "Reply"]);
 const IMAGE_FILE = /\.(png|jpe?g|gif|webp)$/i;
+const USAGE = "Usage: bun run src/ai/replay.ts <export folder> --channels <name or id>[,...]";
 
 export interface ExportChannel {
   readonly id: string;
   readonly name: string;
+  // The channel's category, when the export has one: tells a staff "general" from a public one.
+  readonly category?: string;
   // Oldest first.
   readonly messages: readonly ChatMessage[];
   readonly authorNames: ReadonlyMap<string, string>;
+  // Bots' messages stay in the context but are never picked as questions.
+  readonly botMessageIds: ReadonlySet<string>;
 }
 
 export interface Moment {
@@ -67,10 +73,11 @@ export function parseExportChannel(body: unknown, fileName: string): ExportChann
   };
   if (!isRecord(body) || !isRecord(body.channel) || !Array.isArray(body.messages)) return fail();
   const rawMessages: unknown[] = body.messages;
-  const { id: channelId, name } = body.channel;
+  const { id: channelId, name, category } = body.channel;
   if (!isString(channelId) || !isString(name)) return fail();
 
   const authorNames = new Map<string, string>();
+  const botMessageIds = new Set<string>();
   const messages: ChatMessage[] = [];
   for (const raw of rawMessages) {
     if (!isRecord(raw) || !isRecord(raw.author)) return fail();
@@ -89,6 +96,7 @@ export function parseExportChannel(body: unknown, fileName: string): ExportChann
       return { name: file.fileName, kind: IMAGE_FILE.test(file.fileName) ? "image" : "file" };
     });
     authorNames.set(author.id, authorName);
+    if (author.isBot === true) botMessageIds.add(id);
     const replyToId =
       isRecord(reference) && isString(reference.messageId) ? reference.messageId : null;
     messages.push({
@@ -102,13 +110,22 @@ export function parseExportChannel(body: unknown, fileName: string): ExportChann
     });
   }
   messages.sort((a, b) => a.createdAt - b.createdAt);
-  return { id: channelId, name, messages, authorNames };
+  return {
+    id: channelId,
+    name,
+    ...(isString(category) ? { category } : {}),
+    messages,
+    authorNames,
+    botMessageIds,
+  };
 }
 
 async function readExportFile(folder: string, fileName: string): Promise<ExportChannel> {
+  // Read errors are real I/O problems and propagate as they are; only bad JSON is a bad export.
+  const text = await Bun.file(join(folder, fileName)).text();
   let body: unknown;
   try {
-    body = await Bun.file(join(folder, fileName)).json();
+    body = JSON.parse(text);
   } catch {
     throw new ExportFormatError(fileName);
   }
@@ -150,24 +167,22 @@ export function pickMoments(channels: readonly ExportChannel[], limit = MOMENT_C
   const others: Candidate[] = [];
   for (const channel of channels) {
     channel.messages.forEach((message, index) => {
-      if (index === 0 || message.text.trim() === "") return;
+      if (index === 0 || message.text.trim() === "" || channel.botMessageIds.has(message.id)) {
+        return;
+      }
       (message.text.includes("?") ? questions : others).push({ channel, index });
     });
   }
   const pickedQuestions = evenlySpaced(questions, limit);
   const picked = [...pickedQuestions, ...evenlySpaced(others, limit - pickedQuestions.length)];
 
-  // Built only for the picked moments: one lookup per channel, shared by its moments.
-  const fetchers = new Map<ExportChannel, MessageFetcher>();
-  const fetcherFor = (channel: ExportChannel): MessageFetcher => {
-    let fetcher = fetchers.get(channel);
-    if (fetcher === undefined) {
+  // One lookup per channel, shared by its moments.
+  const fetchers = new Map(
+    channels.map((channel): [ExportChannel, MessageFetcher] => {
       const byId = new Map(channel.messages.map((message) => [message.id, message]));
-      fetcher = async (id) => byId.get(id) ?? null;
-      fetchers.set(channel, fetcher);
-    }
-    return fetcher;
-  };
+      return [channel, async (id) => byId.get(id) ?? null];
+    }),
+  );
   return picked
     .map(({ channel, index }): Moment => {
       const question = channel.messages[index] as ChatMessage;
@@ -175,7 +190,7 @@ export function pickMoments(channels: readonly ExportChannel[], limit = MOMENT_C
         channelName: channel.name,
         question,
         recent: channel.messages.slice(Math.max(0, index - RECENT_MESSAGE_LIMIT), index),
-        fetchMessage: fetcherFor(channel),
+        fetchMessage: fetchers.get(channel) as MessageFetcher,
       };
     })
     .sort((a, b) => a.question.createdAt - b.question.createdAt);
@@ -222,17 +237,33 @@ export interface ReplayDependencies {
   readonly loadSystemPrompt: () => Promise<string>;
 }
 
-function parseArgs(args: readonly string[]): { folder?: string; channels?: string[] } {
-  const flag = args.indexOf("--channels");
-  const channels =
-    flag === -1
-      ? undefined
-      : (args[flag + 1] ?? "")
-          .split(",")
-          .map((name) => name.trim().replace(/^#/, ""))
-          .filter((name) => name !== "");
-  const folder = args.find((_, index) => flag === -1 || (index !== flag && index !== flag + 1));
-  return { folder, channels };
+function readArgs(args: readonly string[]): { folder?: string; channels?: string[] } | null {
+  let parsed: { positionals: string[]; values: { channels?: string } };
+  try {
+    parsed = parseArgs({
+      args: [...args],
+      options: { channels: { type: "string" } },
+      allowPositionals: true,
+    });
+  } catch {
+    return null;
+  }
+  const { positionals, values } = parsed;
+  if (positionals.length > 1) return null;
+  const channels = values.channels
+    ?.split(",")
+    .map((name) => name.trim().replace(/^#/, ""))
+    .filter((name) => name !== "");
+  return { folder: positionals[0], channels };
+}
+
+function describeChannel(channel: ExportChannel): string {
+  const category = channel.category === undefined ? "" : ` in ${channel.category}`;
+  return `#${channel.name}${category} (${channel.id})`;
+}
+
+function isMissingFile(err: unknown): boolean {
+  return isRecord(err) && err.code === "ENOENT";
 }
 
 /**
@@ -244,14 +275,23 @@ export async function runReplay(
   deps: ReplayDependencies,
 ): Promise<number> {
   const { write } = deps;
-  const { folder, channels: wanted } = parseArgs(args);
-  if (folder === undefined) {
-    write("Usage: bun run src/ai/replay.ts <export folder> --channels <name or id>[,...]");
+  const parsed = readArgs(args);
+  if (parsed === null || parsed.folder === undefined) {
+    write(USAGE);
     return 1;
   }
-  const channels = await readExportFolder(folder);
+  const { folder, channels: wanted } = parsed;
+  let channels: ExportChannel[];
+  try {
+    channels = await readExportFolder(folder);
+  } catch (err) {
+    if (!isMissingFile(err)) throw err;
+    write(USAGE);
+    write(`Export folder not found: ${folder}`);
+    return 1;
+  }
   if (wanted === undefined || wanted.length === 0) {
-    const found = channels.map((channel) => `#${channel.name} (${channel.id})`).join(", ");
+    const found = channels.map(describeChannel).join(", ");
     write(`Channels in this export: ${found}`);
     write(
       "Name the public channels to send with --channels <name or id>[,...]. Never send private or staff channels.",
@@ -260,9 +300,17 @@ export async function runReplay(
   }
   const selected: ExportChannel[] = [];
   for (const name of wanted) {
-    const channel = channels.find((candidate) => candidate.name === name || candidate.id === name);
+    const byId = channels.find((candidate) => candidate.id === name);
+    // Names are not unique: a staff category can hold its own "general".
+    const matches = byId === undefined ? channels.filter((c) => c.name === name) : [byId];
+    const [channel] = matches;
     if (channel === undefined) {
       write(`No channel named ${name} in this export.`);
+      return 1;
+    }
+    if (matches.length > 1) {
+      write(`More than one channel is named ${name}. Pick one by ID with --channels:`);
+      for (const match of matches) write(`  ${describeChannel(match)}`);
       return 1;
     }
     if (!selected.includes(channel)) selected.push(channel);
@@ -270,7 +318,7 @@ export async function runReplay(
 
   const model = deps.createModel();
   const system = await deps.loadSystemPrompt();
-  write(`Sending these channels to the model: ${selected.map((c) => `#${c.name}`).join(", ")}`);
+  write(`Sending these channels to the model: ${selected.map(describeChannel).join(", ")}`);
   write("");
   await replay({
     moments: pickMoments(selected),

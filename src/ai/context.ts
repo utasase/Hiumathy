@@ -134,7 +134,7 @@ export async function buildModelRequest(input: ModelRequestInput): Promise<Model
     channelId: question.channelId,
     system,
     context: buildConversationContext({ question, replyChain, recent, names }),
-    asker: question.authorName,
+    asker: sanitizeChatText(question.authorName),
     question: sanitizeChatText(readableText(question.text, names)),
   };
 }

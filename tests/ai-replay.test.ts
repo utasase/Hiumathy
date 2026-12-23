@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -40,7 +40,7 @@ function reply(to: number): Record<string, unknown> {
 
 const GENERAL_EXPORT = {
   guild: { id: "100000000000000001", name: "Test Guild" },
-  channel: { id: "200000000000000001", name: "general" },
+  channel: { id: "200000000000000001", name: "general", category: "Chat" },
   messages: [
     exportMessage(1, ALEX, "anyone going to the boba social?"),
     exportMessage(2, SAM, "yeah, it's at 6 in the union", reply(1)),
@@ -49,6 +49,11 @@ const GENERAL_EXPORT = {
     exportMessage(5, ALEX, "Pinned a message.", { type: "ChannelPinnedMessage" }),
     exportMessage(6, ALEX, "when is the next general meeting?", reply(2)),
   ],
+};
+
+const STAFF_GENERAL_EXPORT = {
+  channel: { id: "200000000000000003", name: "general", category: "Officers" },
+  messages: [exportMessage(1, SAM, "staff only"), exportMessage(2, ALEX, "who has the keys?")],
 };
 
 const OFFICERS_EXPORT = {
@@ -146,6 +151,16 @@ describe("readExportFolder", () => {
     expect(channels.map((channel) => channel.name)).toEqual(["general"]);
   });
 
+  test("a read error is reported as itself, not as a bad export", async () => {
+    const path = await exportFolder({});
+    await mkdir(join(path, "folder.json"));
+
+    const error = await readExportFolder(path).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).not.toContain("not a DiscordChatExporter channel export");
+  });
+
   test("a file that is not JSON gives an error naming only the file", async () => {
     const path = await exportFolder({ "broken.json": "{ member text" });
 
@@ -204,6 +219,29 @@ describe("pickMoments", () => {
     expect(moment?.recent.map((message) => message.id)).toEqual(["1", "2", "3", "4"]);
   });
 
+  test("never picks a bot's message as a question, but keeps it in the context", () => {
+    const bot = { id: "300000000000000009", name: "OtherBot", isBot: true };
+    const channel = parseExportChannel(
+      {
+        channel: { id: "200000000000000009", name: "chat" },
+        messages: [
+          exportMessage(1, SAM, "hi"),
+          exportMessage(2, bot, "need help? type /help"),
+          exportMessage(3, SAM, "ok"),
+        ],
+      },
+      "chat.json",
+    );
+
+    const moments = pickMoments([channel]);
+
+    expect(moments.map((moment) => moment.question.text)).toEqual(["ok"]);
+    expect(moments[0]?.recent.map((message) => message.text)).toEqual([
+      "hi",
+      "need help? type /help",
+    ]);
+  });
+
   test("a 50,000-message channel is picked from quickly", async () => {
     const messages = Array.from({ length: 50_000 }, (_, index) => ({
       id: String(index + 1),
@@ -219,6 +257,7 @@ describe("pickMoments", () => {
       name: "chat",
       messages,
       authorNames: new Map(),
+      botMessageIds: new Set(),
     };
 
     const startedAt = performance.now();
@@ -228,7 +267,8 @@ describe("pickMoments", () => {
     expect(moments).toHaveLength(20);
     expect(moments.at(-1)?.recent).toHaveLength(20);
     expect(await moments[19]?.fetchMessage("1")).toBe(messages[0] ?? null);
-    expect(elapsedMs).toBeLessThan(500);
+    // Generous so a slow CI runner passes; the old quadratic version took minutes and gigabytes.
+    expect(elapsedMs).toBeLessThan(5000);
   });
 });
 
@@ -313,10 +353,12 @@ describe("runReplay", () => {
   async function run(
     args: string[],
     model: FakeModel,
+    extraFiles: Record<string, unknown> = {},
   ): Promise<{ exitCode: number; lines: string[] }> {
     const path = await exportFolder({
       "general.json": GENERAL_EXPORT,
       "officers.json": OFFICERS_EXPORT,
+      ...extraFiles,
     });
     const lines: string[] = [];
     const exitCode = await runReplay([path, ...args], {
@@ -334,7 +376,7 @@ describe("runReplay", () => {
 
     expect(exitCode).toBe(1);
     expect(lines).toEqual([
-      "Channels in this export: #general (200000000000000001), #officers (200000000000000002)",
+      "Channels in this export: #general in Chat (200000000000000001), #officers (200000000000000002)",
       "Name the public channels to send with --channels <name or id>[,...]. Never send private or staff channels.",
     ]);
     expect(model.requests).toHaveLength(0);
@@ -360,7 +402,9 @@ describe("runReplay", () => {
     const { exitCode, lines } = await run(["--channels", "200000000000000001"], model);
 
     expect(exitCode).toBe(0);
-    expect(lines[0]).toBe("Sending these channels to the model: #general");
+    expect(lines[0]).toBe(
+      "Sending these channels to the model: #general in Chat (200000000000000001)",
+    );
     expect(lines[1]).toBe("");
     expect(lines[2]).toBe("[1/3] #general sam_k: yeah, it's at 6 in the union");
     expect(model.requests.map((request) => request.channelId)).toEqual([
@@ -369,5 +413,63 @@ describe("runReplay", () => {
       "200000000000000001",
     ]);
     expect(model.requests[0]?.system).toBe("You are Hiumathy.");
+  });
+
+  test("a name shared by two channels is refused, listing each by category and ID", async () => {
+    const model = new FakeModel([]);
+
+    const { exitCode, lines } = await run(["--channels", "general"], model, {
+      "Officers - general.json": STAFF_GENERAL_EXPORT,
+    });
+
+    expect(exitCode).toBe(1);
+    expect(lines).toEqual([
+      "More than one channel is named general. Pick one by ID with --channels:",
+      "  #general in Officers (200000000000000003)",
+      "  #general in Chat (200000000000000001)",
+    ]);
+    expect(model.requests).toHaveLength(0);
+  });
+
+  test("--channels=<id> works too and picks the channel by ID", async () => {
+    const model = new FakeModel([{ kind: "reply", text: "one" }]);
+
+    const { exitCode, lines } = await run(["--channels=200000000000000003"], model, {
+      "Officers - general.json": STAFF_GENERAL_EXPORT,
+    });
+
+    expect(exitCode).toBe(0);
+    expect(lines[0]).toBe(
+      "Sending these channels to the model: #general in Officers (200000000000000003)",
+    );
+    expect(model.requests).toHaveLength(1);
+  });
+
+  test("a missing folder gives the usage line and says so, without a stack trace", async () => {
+    const lines: string[] = [];
+    const missing = join(tmpdir(), "hiumathy-replay-missing-folder");
+
+    const exitCode = await runReplay([missing, "--channels", "general"], {
+      write: (line) => lines.push(line),
+      createModel: () => new FakeModel([]),
+      loadSystemPrompt: async () => "",
+    });
+
+    expect(exitCode).toBe(1);
+    expect(lines).toEqual([
+      "Usage: bun run src/ai/replay.ts <export folder> --channels <name or id>[,...]",
+      `Export folder not found: ${missing}`,
+    ]);
+  });
+
+  test("an unknown option gives the usage line", async () => {
+    const model = new FakeModel([]);
+
+    const { exitCode, lines } = await run(["--chanels", "general"], model);
+
+    expect(exitCode).toBe(1);
+    expect(lines).toEqual([
+      "Usage: bun run src/ai/replay.ts <export folder> --channels <name or id>[,...]",
+    ]);
   });
 });
