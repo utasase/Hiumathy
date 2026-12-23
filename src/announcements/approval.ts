@@ -10,6 +10,7 @@ import {
   type Message,
   type MessageContextMenuCommandInteraction,
   MessageFlags,
+  type ModalSubmitInteraction,
   type Role,
 } from "discord.js";
 import { and, desc, eq } from "drizzle-orm";
@@ -18,6 +19,7 @@ import { ANNOUNCEMENT_APPROVE_ACTION, postAction, recordAction } from "../core/a
 import type { Database } from "../core/db.ts";
 import type { Logger } from "../core/logger.ts";
 import { isCredited, isOfficer, memberRoleIds } from "../core/permissions.ts";
+import { unschedule } from "../core/scheduler.ts";
 import { actionLog, draftedAnnouncements } from "../core/schema.ts";
 
 import { SUBMIT_DRAFT_COMMAND_NAME } from "./command.ts";
@@ -28,6 +30,11 @@ export const APPROVAL_BUTTON_PREFIX = "announcement:approve:";
 export const CHANNEL_SELECT_PREFIX = "announcement:select-channel:";
 export const CONFIRM_BUTTON_PREFIX = "announcement:confirm:";
 export const CANCEL_BUTTON_PREFIX = "announcement:cancel:";
+export const SCHEDULE_BUTTON_PREFIX = "announcement:schedule:";
+export const SCHEDULE_MODAL_PREFIX = "announcement:schedule-at:";
+
+// One scheduled post per draft at a time, so a restart can never add it twice.
+export const scheduledPostKey = (draftRowId: number): string => `announcement:${draftRowId}`;
 
 const DISCORD_ID_PATTERN = /^\d{17,20}$/;
 
@@ -37,7 +44,7 @@ const draftFooter = (draftId: string): string => `Draft ID: ${draftId}`;
 // Block pings to broad or privileged roles.
 const BLOCKED_ROLE_TAGS = new Set(["@everyone", "admin", "officers"]);
 
-const MESSAGES = {
+export const MESSAGES = {
   invalidInteraction: "This announcement action is invalid or has expired.",
   notOfficer: "You do not have permission to approve announcements.",
   ownDraft: "You can't approve a draft you wrote.",
@@ -55,12 +62,20 @@ interface PublishedDetails {
   messageUrl: string;
 }
 
-type OfficerInteraction = ButtonInteraction | ChannelSelectMenuInteraction;
+type OfficerInteraction = ButtonInteraction | ChannelSelectMenuInteraction | ModalSubmitInteraction;
 
 type IdTuples = { 1: [string]; 2: [string, string]; 3: [string, string, string] };
 
 type DraftStatus =
   | { state: "pending"; draftId: string; authorId: string; announcementUrl?: string | undefined }
+  | {
+      state: "scheduled";
+      draftId: string;
+      authorId: string;
+      approverId: string;
+      targetChannelId: string;
+      postsAt: string;
+    }
   | {
       state: "published";
       draftId: string;
@@ -73,9 +88,9 @@ type DraftStatus =
 // #endregion
 
 // #region Helpers
-const byDraft = (draftId: string) => eq(draftedAnnouncements.draftMessageId, draftId);
+export const byDraft = (draftId: string) => eq(draftedAnnouncements.draftMessageId, draftId);
 
-function isDiscordId(value: string | undefined): value is string {
+export function isDiscordId(value: string | undefined): value is string {
   return value !== undefined && DISCORD_ID_PATTERN.test(value);
 }
 
@@ -89,17 +104,17 @@ function parseIds<N extends keyof IdTuples>(
   return parts as IdTuples[N];
 }
 
-function replyEphemeral(
+export function replyEphemeral(
   interaction: OfficerInteraction | MessageContextMenuCommandInteraction,
   options: {
     content: string;
-    components?: ActionRowBuilder<ButtonBuilder | ChannelSelectMenuBuilder>[];
+    components?: (ActionRowBuilder<ButtonBuilder> | ActionRowBuilder<ChannelSelectMenuBuilder>)[];
   },
 ): Promise<unknown> {
   return interaction.reply({ ...options, flags: MessageFlags.Ephemeral });
 }
 
-async function authorizeOfficer<N extends keyof IdTuples>(
+export async function authorizeOfficer<N extends keyof IdTuples>(
   interaction: OfficerInteraction,
   prefix: string,
   officerRoleId: string,
@@ -125,7 +140,10 @@ function getAnnouncementUrl(embeds: Message["embeds"]): string | undefined {
   return field?.value.match(/https:\/\/discord\.com\/channels\/\d+\/\d+\/\d+/)?.[0];
 }
 
-async function lastApproverId(db: Database, draftRowId: number): Promise<string | undefined> {
+export async function lastApproverId(
+  db: Database,
+  draftRowId: number,
+): Promise<string | undefined> {
   const [entry] = await db
     .select({ actorId: actionLog.actorId })
     .from(actionLog)
@@ -175,10 +193,10 @@ export function prepareAnnouncement(
 
 // #region Component builders
 
-function buildStatusEmbed(status: DraftStatus): EmbedBuilder {
+export function buildStatusEmbed(status: DraftStatus): EmbedBuilder {
   const embed = new EmbedBuilder().setFooter({ text: draftFooter(status.draftId) }).setTimestamp();
 
-  if (status.announcementUrl) {
+  if (status.state !== "scheduled" && status.announcementUrl) {
     embed.addFields({
       name: "Announcement",
       value: `[Jump to announcement](${status.announcementUrl})`,
@@ -198,6 +216,18 @@ function buildStatusEmbed(status: DraftStatus): EmbedBuilder {
       );
   }
 
+  if (status.state === "scheduled") {
+    return embed
+      .setColor(0x3498db)
+      .setTitle("🕒 Announcement Scheduled")
+      .addFields(
+        { name: "Submitted By", value: `<@${status.authorId}>`, inline: true },
+        { name: "Approved By", value: `<@${status.approverId}>`, inline: true },
+        { name: "Posts To", value: `<#${status.targetChannelId}>`, inline: true },
+        { name: "Posts At", value: `${status.postsAt} Central time`, inline: true },
+      );
+  }
+
   return embed
     .setColor(0x2ecc71)
     .setTitle(PUBLISHED_TITLE)
@@ -208,7 +238,7 @@ function buildStatusEmbed(status: DraftStatus): EmbedBuilder {
     );
 }
 
-function buildPublishedLogEmbed(details: PublishedDetails): EmbedBuilder {
+export function buildPublishedLogEmbed(details: PublishedDetails): EmbedBuilder {
   const { authorId, approverId, targetChannelId, messageUrl } = details;
 
   return new EmbedBuilder()
@@ -222,7 +252,7 @@ function buildPublishedLogEmbed(details: PublishedDetails): EmbedBuilder {
     .setTimestamp();
 }
 
-function buildApprovalRow(draftMessageId: string): ActionRowBuilder<ButtonBuilder> {
+export function buildApprovalRow(draftMessageId: string): ActionRowBuilder<ButtonBuilder> {
   const button = new ButtonBuilder()
     .setCustomId(`${APPROVAL_BUTTON_PREFIX}${draftMessageId}`)
     .setLabel("Approve")
@@ -243,6 +273,18 @@ function buildChannelSelectRow(
     .setMaxValues(1);
 
   return new ActionRowBuilder<ChannelSelectMenuBuilder>().addComponents(select);
+}
+
+function buildScheduleRow(
+  draftMessageId: string,
+  botReplyId: string,
+): ActionRowBuilder<ButtonBuilder> {
+  const button = new ButtonBuilder()
+    .setCustomId(`${SCHEDULE_BUTTON_PREFIX}${draftMessageId}:${botReplyId}`)
+    .setLabel("Post at a set time")
+    .setStyle(ButtonStyle.Secondary);
+
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(button);
 }
 
 function buildConfirmationRow(
@@ -323,7 +365,11 @@ export async function handleDraftEdited(
   const prompt = await draft.channel.messages.fetch({ message: row.botMessageId, force: true });
   if (editedTimestamp <= (prompt.editedTimestamp ?? prompt.createdTimestamp)) return false;
 
-  await db.update(draftedAnnouncements).set({ status: "pending" }).where(byDraft(draft.id));
+  // An edit withdraws the approval, so a scheduled post of the old text must not go out.
+  await db.transaction(async (tx) => {
+    await tx.update(draftedAnnouncements).set({ status: "pending" }).where(byDraft(draft.id));
+    await unschedule(tx, scheduledPostKey(row.id));
+  });
   await prompt.edit({
     embeds: [
       buildStatusEmbed({
@@ -363,8 +409,11 @@ export async function handleApprovalButton(
   }
 
   await replyEphemeral(interaction, {
-    content: "Select a channel to publish this draft to.",
-    components: [buildChannelSelectRow(draftMessageId, botReplyId)],
+    content: "Select a channel to publish this draft to, or post it later in the bulletin.",
+    components: [
+      buildChannelSelectRow(draftMessageId, botReplyId),
+      buildScheduleRow(draftMessageId, botReplyId),
+    ],
   });
 }
 

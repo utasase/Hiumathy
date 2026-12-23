@@ -6,12 +6,15 @@ import { type DatabaseHandle, openDatabase, runMigrations } from "../src/core/db
 import { createLogger } from "../src/core/logger.ts";
 import {
   failInterruptedJobs,
+  formatChicago,
   type Job,
   type JobHandler,
   nextChicagoTime,
+  parseChicagoDateTime,
   runDueJobs,
   schedule,
   startScheduler,
+  unschedule,
 } from "../src/core/scheduler.ts";
 import { actionLog as actionLogTable, scheduledJobs } from "../src/core/schema.ts";
 
@@ -693,6 +696,31 @@ describe.skipIf(!hasTestDatabase)("scheduler (real Postgres)", () => {
       ["bulletin", "pending"],
     ]);
   });
+
+  test("unschedule removes a job that has not run, so its key can be used again", async () => {
+    await schedule(database.db, { kind: "announcement", runAt: MONDAY_9AM, key: "announcement:9" });
+
+    await unschedule(database.db, "announcement:9");
+    const again = await schedule(database.db, {
+      kind: "announcement",
+      runAt: minutesAfter(MONDAY_9AM, 30),
+      key: "announcement:9",
+    });
+
+    expect(again).toBe(true);
+    expect((await storedJobs()).map(({ runAt, status }) => ({ runAt, status }))).toEqual([
+      { runAt: minutesAfter(MONDAY_9AM, 30), status: "pending" },
+    ]);
+  });
+
+  test("unschedule leaves a running job alone", async () => {
+    await schedule(database.db, { kind: "announcement", runAt: MONDAY_9AM, key: "announcement:8" });
+    await database.db.update(scheduledJobs).set({ status: "running" });
+
+    await unschedule(database.db, "announcement:8");
+
+    expect((await storedJobs()).map((job) => job.status)).toEqual(["running"]);
+  });
 });
 
 describe("nextChicagoTime", () => {
@@ -721,5 +749,41 @@ describe("nextChicagoTime", () => {
     expect(nextChicagoTime(new Date("2026-11-01T05:00:00.000Z"), 4)).toEqual(
       new Date("2026-11-01T10:00:00.000Z"),
     );
+  });
+});
+
+describe("parseChicagoDateTime", () => {
+  test("reads a winter time as Central Standard Time", () => {
+    expect(parseChicagoDateTime("2027-01-15 18:00")).toEqual(new Date("2027-01-16T00:00:00.000Z"));
+  });
+
+  test("reads a summer time as Central Daylight Time", () => {
+    expect(parseChicagoDateTime("2027-07-04 09:30")).toEqual(new Date("2027-07-04T14:30:00.000Z"));
+  });
+
+  test("allows spaces around the text", () => {
+    expect(parseChicagoDateTime(" 2027-01-15 18:00 ")).toEqual(
+      new Date("2027-01-16T00:00:00.000Z"),
+    );
+  });
+
+  test.each([
+    "2027-01-15 6pm",
+    "01/15/2027 18:00",
+    "2027-02-30 10:00",
+    "2027-01-15 24:00",
+    "2027-01-15 18:60",
+    // Clocks spring forward from 2:00 to 3:00 that night, so 2:30 never happens.
+    "2027-03-14 02:30",
+    "",
+  ])("refuses %p", (text) => {
+    expect(parseChicagoDateTime(text)).toBeUndefined();
+  });
+});
+
+describe("formatChicago", () => {
+  test("shows an instant as the date and time in Chicago", () => {
+    expect(formatChicago(new Date("2027-01-16T00:00:00.000Z"))).toBe("2027-01-15 18:00");
+    expect(formatChicago(new Date("2027-07-04T14:30:59.000Z"))).toBe("2027-07-04 09:30");
   });
 });

@@ -1,5 +1,5 @@
 import type { Client } from "discord.js";
-import { and, asc, eq, gt, inArray, lte, type SQL, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, lte, ne, type SQL, sql } from "drizzle-orm";
 
 import { postAction, recordAction } from "./action_logger.ts";
 import type { Database, Transaction } from "./db.ts";
@@ -115,14 +115,47 @@ function fromChicago(wall: WallClock): Date {
   return new Date(guess);
 }
 
+const pad = (n: number): string => String(n).padStart(2, "0");
+
 export function chicagoDate(instant: Date): string {
   const { year, month, day } = toChicago(instant);
-  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  return `${year}-${pad(month)}-${pad(day)}`;
 }
 
 function addChicagoDays(instant: Date, days: number): Date {
   const wall = toChicago(instant);
   return fromChicago({ ...wall, day: wall.day + days });
+}
+
+// Reads `YYYY-MM-DD HH:MM` as a time in Chicago. Undefined for any other text, a date that does
+// not exist, or a time skipped when clocks spring forward.
+export function parseChicagoDateTime(text: string): Date | undefined {
+  const match = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})$/.exec(text.trim());
+  if (!match) {
+    return undefined;
+  }
+  const [year, month, day, hour, minute] = match.slice(1).map(Number) as [
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  const instant = fromChicago({ year, month, day, hour, minute, second: 0 });
+  const back = toChicago(instant);
+  const sameClock =
+    back.year === year &&
+    back.month === month &&
+    back.day === day &&
+    back.hour === hour &&
+    back.minute === minute;
+  return sameClock ? instant : undefined;
+}
+
+// The date and time in Chicago as `YYYY-MM-DD HH:MM`, the form parseChicagoDateTime reads.
+export function formatChicago(instant: Date): string {
+  const { hour, minute } = toChicago(instant);
+  return `${chicagoDate(instant)} ${pad(hour)}:${pad(minute)}`;
 }
 
 // The first time after `after` that the clock in Chicago reads `hour`:00.
@@ -131,13 +164,22 @@ export function nextChicagoTime(after: Date, hour: number): Date {
   return today > after ? today : addChicagoDays(today, 1);
 }
 
-// Returns false if a job with the same key already exists
-export async function schedule(db: Database, job: NewJob): Promise<boolean> {
+// Returns false if a job with the same key already exists. Pass a transaction to add the job
+// together with the change that needs it.
+export async function schedule(db: Database | Transaction, job: NewJob): Promise<boolean> {
   // On spring-forward day 2:00-2:59 does not exist, so every later run would land an hour early.
   if (job.repeat && toChicago(job.runAt).hour === 2) {
     throw new Error("Repeating jobs cannot run between 2:00 and 3:00 in Chicago");
   }
   return insertJob(db, job);
+}
+
+// Deletes the job with this key unless it is running, so the key can be scheduled again. A job
+// that already ran loses only its record.
+export async function unschedule(db: Database | Transaction, key: string): Promise<void> {
+  await db
+    .delete(scheduledJobs)
+    .where(and(eq(scheduledJobs.key, key), ne(scheduledJobs.status, "running")));
 }
 
 async function insertJob(db: Database | Transaction, job: NewJob): Promise<boolean> {

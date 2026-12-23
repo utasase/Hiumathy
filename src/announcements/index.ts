@@ -17,8 +17,16 @@ import {
   handleDraftEdited,
   handleSubmitDraftCommand,
   replyWithApprovalButton,
+  SCHEDULE_BUTTON_PREFIX,
+  SCHEDULE_MODAL_PREFIX,
 } from "./approval.ts";
 import { submitDraftCommand } from "./command.ts";
+import {
+  handleScheduleButton,
+  handleScheduleSubmit,
+  postScheduledAnnouncement,
+  SCHEDULED_POST_JOB,
+} from "./scheduled.ts";
 
 const MIN_DRAFT_LENGTH: number = 200;
 
@@ -63,6 +71,12 @@ export const announcementsModule: BotModule = {
     });
 
     const officersRoleId = config.roles.officers;
+    const scheduling = {
+      bulletinChannelId: config.channels.bulletin,
+      actionLogChannelId: config.channels.actionLog,
+      db,
+      logger,
+    };
 
     client.on(Events.InteractionCreate, (interaction) => {
       const onError = (label: string) => (error: unknown) => {
@@ -75,6 +89,14 @@ export const announcementsModule: BotModule = {
         void handleSubmitDraftCommand(interaction, officersRoleId, db).catch(
           onError("Failed to handle submit-draft command"),
         );
+      } else if (
+        interaction.isModalSubmit() &&
+        interaction.customId.startsWith(SCHEDULE_MODAL_PREFIX)
+      ) {
+        void handleScheduleSubmit(interaction, {
+          ...scheduling,
+          officerRoleId: officersRoleId,
+        }).catch(onError("Failed to handle the schedule form"));
       }
     });
 
@@ -83,6 +105,10 @@ export const announcementsModule: BotModule = {
     logger.info("Announcements module registered");
 
     return {
+      jobs: {
+        [SCHEDULED_POST_JOB]: (job) =>
+          postScheduledAnnouncement(job.details, { ...scheduling, client }),
+      },
       buttons: {
         [APPROVAL_BUTTON_PREFIX]: (interaction) =>
           handleApprovalButton(interaction, officersRoleId, db),
@@ -95,6 +121,8 @@ export const announcementsModule: BotModule = {
             config.channels.actionLog,
           ),
         [CANCEL_BUTTON_PREFIX]: handleCancelAnnouncement,
+        [SCHEDULE_BUTTON_PREFIX]: (interaction) =>
+          handleScheduleButton(interaction, officersRoleId),
       },
       menus: {
         [CHANNEL_SELECT_PREFIX]: async (interaction) => {
