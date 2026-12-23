@@ -352,11 +352,9 @@ export async function handleApprovalButton(
   interaction: ButtonInteraction,
   officerRoleId: string,
   _db: Database,
-): Promise<boolean> {
-  if (!interaction.customId.startsWith(APPROVAL_BUTTON_PREFIX)) return false;
-
+): Promise<void> {
   const ids = await authorizeOfficer(interaction, APPROVAL_BUTTON_PREFIX, officerRoleId, 1);
-  if (!ids) return true;
+  if (!ids) return;
 
   const [draftMessageId] = ids;
 
@@ -370,40 +368,43 @@ export async function handleApprovalButton(
       content: `Update the existing announcement in <#${existingChannelId}>?`,
       components: [buildConfirmationRow(draftMessageId, existingChannelId, botReplyId)],
     });
-    return true;
+    return;
   }
 
   await replyEphemeral(interaction, {
     content: "Select a channel to publish this draft to.",
     components: [buildChannelSelectRow(draftMessageId, botReplyId)],
   });
-  return true;
+  return;
 }
 
 export async function handleAnnouncementChannelSelect(
   interaction: ChannelSelectMenuInteraction,
   officerRoleId: string,
   _db: Database,
-): Promise<boolean> {
-  if (!interaction.customId.startsWith(CHANNEL_SELECT_PREFIX)) return false;
-
+): Promise<void> {
   const ids = await authorizeOfficer(interaction, CHANNEL_SELECT_PREFIX, officerRoleId, 2);
-  if (!ids) return true;
+  if (!ids) return;
 
   const [draftMessageId, botReplyId] = ids;
 
   const selectedChannelId = interaction.values.length === 1 ? interaction.values[0] : undefined;
   if (!isDiscordId(selectedChannelId)) {
     await replyEphemeral(interaction, { content: MESSAGES.invalidChannel });
-    return true;
+    return;
   }
 
   await interaction.update({
     content: `Are you sure you want to publish this announcement to <#${selectedChannelId}>?`,
     components: [buildConfirmationRow(draftMessageId, selectedChannelId, botReplyId)],
   });
+}
 
-  return true;
+export async function handleCancelAnnouncement(interaction: ButtonInteraction): Promise<void> {
+  await interaction.update({
+    content: "Announcement posting canceled.",
+    components: [],
+  });
 }
 
 export async function handleConfirmAnnouncement(
@@ -412,23 +413,13 @@ export async function handleConfirmAnnouncement(
   db: Database,
   logger: Logger,
   actionLogChannelId: string,
-): Promise<boolean> {
-  if (interaction.customId.startsWith(CANCEL_BUTTON_PREFIX)) {
-    await interaction.update({
-      content: "Announcement posting canceled.",
-      components: [],
-    });
-    return true;
-  }
-
-  if (!interaction.customId.startsWith(CONFIRM_BUTTON_PREFIX)) return false;
-
+): Promise<void> {
   const ids = await authorizeOfficer(interaction, CONFIRM_BUTTON_PREFIX, officerRoleId, 3);
-  if (!ids) return true;
+  if (!ids) return;
 
   if (!interaction.channel) {
     await replyEphemeral(interaction, { content: MESSAGES.invalidInteraction });
-    return true;
+    return;
   }
 
   const [draftMessageId, selectedChannelId, botReplyId] = ids;
@@ -444,11 +435,11 @@ export async function handleConfirmAnnouncement(
     const [current] = await db.select().from(draftedAnnouncements).where(byDraft(draftMessageId));
     if (!current) {
       await finish(MESSAGES.invalidInteraction);
-      return true;
+      return;
     }
     if (isCredited(interaction.user.id, [current.authorId])) {
       await finish(MESSAGES.ownDraft);
-      return true;
+      return;
     }
 
     // Only one caller can move a draft from pending to publishing.
@@ -467,7 +458,7 @@ export async function handleConfirmAnnouncement(
         components: [],
         allowedMentions: { parse: [] },
       });
-      return true;
+      return;
     }
     claimed = true;
 
@@ -475,7 +466,7 @@ export async function handleConfirmAnnouncement(
     const draftMessage = await messages.fetch({ message: draftMessageId, force: true });
     if ((draftMessage.editedTimestamp ?? 0) > reviewStartedAt) {
       await finish("The draft changed during review. Click Approve again.");
-      return true;
+      return;
     }
 
     const { content, roles } = prepareAnnouncement(
@@ -488,13 +479,13 @@ export async function handleConfirmAnnouncement(
     const targetChannel = await interaction.client.channels.fetch(targetChannelId);
     if (!targetChannel?.isSendable()) {
       await finish(MESSAGES.invalidChannel);
-      return true;
+      return;
     }
 
     const files = [...draftMessage.attachments.values()].map((att) => att.url);
     if (!content && files.length === 0) {
       await finish("The draft message has no content to post.");
-      return true;
+      return;
     }
 
     let announcement: Message;
@@ -590,8 +581,6 @@ export async function handleConfirmAnnouncement(
         .where(byDraft(draftMessageId));
     }
   }
-
-  return true;
 }
 
 export async function handleSubmitDraftCommand(

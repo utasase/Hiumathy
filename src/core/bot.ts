@@ -74,8 +74,8 @@ export async function registerEnabledModules<TClient extends DiscordClientLike>(
   const menuHandlers = new Map<string, MenuHandler>();
   const addSetup = (setup: ModuleSetup | undefined): void => {
     addHandlers(jobHandlers, "job kind", setup?.jobs);
-    addHandlers(buttonHandlers, "button", setup?.buttons);
-    addHandlers(menuHandlers, "menu", setup?.menus);
+    addHandlers(buttonHandlers, "button", setup?.buttons, COMPONENT_PREFIX);
+    addHandlers(menuHandlers, "menu", setup?.menus, COMPONENT_PREFIX);
   };
 
   const coreLogger = createLogger("core", logWriter);
@@ -100,7 +100,7 @@ export async function registerEnabledModules<TClient extends DiscordClientLike>(
     logger.info("Loaded module", { module: name });
   }
 
-  // One listener for every module, attached only once all handlers are known.
+  // One listener routes every module's buttons and menus.
   const interactionLogger = createLogger("interactions", logWriter);
   client.on(Events.InteractionCreate, (interaction) => {
     routeComponent(interaction as Interaction, buttonHandlers, menuHandlers, interactionLogger);
@@ -109,12 +109,19 @@ export async function registerEnabledModules<TClient extends DiscordClientLike>(
   return { loadedModules, jobHandlers };
 }
 
+// A customId's routing prefix: its first two parts, each followed by a colon.
+const COMPONENT_PREFIX = /^[^:]+:[^:]+:$/;
+
 function addHandlers<THandler>(
   handlers: Map<string, THandler>,
   label: string,
   added: Readonly<Record<string, THandler>> = {},
+  keyPattern?: RegExp,
 ): void {
   for (const [key, handler] of Object.entries(added)) {
+    if (keyPattern && !keyPattern.test(key)) {
+      throw new Error(`Prefix "${key}" for a ${label} must look like "feature:action:"`);
+    }
     if (handlers.has(key)) {
       throw new Error(`Two handlers for ${label} "${key}"`);
     }
@@ -132,11 +139,15 @@ function routeComponent(
     return;
   }
   const prefix = `${interaction.customId.split(":", 2).join(":")}:`;
-  const handled = interaction.isButton()
-    ? buttons.get(prefix)?.(interaction)
-    : menus.get(prefix)?.(interaction);
+  // Async, so a handler that throws synchronously is caught and logged too.
+  const handle = async (): Promise<unknown> => {
+    if (interaction.isButton()) {
+      return buttons.get(prefix)?.(interaction);
+    }
+    return menus.get(prefix)?.(interaction);
+  };
   // Only the error's type: a handler's error can hold what a member typed.
-  handled?.catch((err: unknown) => {
+  handle().catch((err: unknown) => {
     logger.error("Button or menu handler failed", { prefix, error: errorType(err) });
   });
 }

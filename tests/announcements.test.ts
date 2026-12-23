@@ -1,7 +1,12 @@
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
 import { SQL } from "bun";
 import { EventEmitter } from "node:events";
-import type { ButtonInteraction, Client, MessageContextMenuCommandInteraction } from "discord.js";
+import type {
+  ButtonInteraction,
+  ChannelSelectMenuInteraction,
+  Client,
+  MessageContextMenuCommandInteraction,
+} from "discord.js";
 import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sql";
 
@@ -12,7 +17,9 @@ import { createLogger } from "../src/core/logger.ts";
 import * as schema from "../src/core/schema.ts";
 
 import {
+  handleAnnouncementChannelSelect,
   handleApprovalButton,
+  handleCancelAnnouncement,
   handleConfirmAnnouncement,
   handleSubmitDraftCommand,
   prepareAnnouncement,
@@ -55,6 +62,83 @@ describe("prepareAnnouncement", () => {
   test("does not ping blocked, unknown or partially matching tags", () => {
     const text = "@-officers @-nobody @-membership @everyone";
     expect(prepareAnnouncement(text, BOT, GUILD_ROLES)).toEqual({ content: text, roles: [] });
+  });
+});
+
+test("Cancel clears the confirmation prompt", async () => {
+  const update = mock(async (_options: unknown) => {});
+  await handleCancelAnnouncement({ update } as unknown as ButtonInteraction);
+  expect(update).toHaveBeenCalledWith({
+    content: "Announcement posting canceled.",
+    components: [],
+  });
+});
+
+describe("officers, before the database is read", () => {
+  const db = drizzle.mock({ schema });
+  const asOfficer = (extra: object) => ({
+    guildId: "100000000000000003",
+    member: { roles: [OFFICER_ROLE] },
+    reply: mock(async (_options: unknown) => {}),
+    ...extra,
+  });
+
+  test("Approve on an already-posted draft offers to update that announcement", async () => {
+    const interaction = asOfficer({
+      customId: "announcement:approve:100000000000000010",
+      message: {
+        id: "100000000000000012",
+        embeds: [
+          {
+            fields: [
+              {
+                name: "Announcement",
+                value:
+                  "[Jump](https://discord.com/channels/100000000000000003/100000000000000011/100000000000000030)",
+              },
+            ],
+          },
+        ],
+      },
+    });
+    await handleApprovalButton(interaction as unknown as ButtonInteraction, OFFICER_ROLE, db);
+    expect(interaction.reply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: "Update the existing announcement in <#100000000000000011>?",
+      }),
+    );
+  });
+
+  test("choosing an invalid channel is refused", async () => {
+    const interaction = asOfficer({
+      customId: "announcement:select-channel:100000000000000010:100000000000000012",
+      values: ["not-a-channel"],
+    });
+    await handleAnnouncementChannelSelect(
+      interaction as unknown as ChannelSelectMenuInteraction,
+      OFFICER_ROLE,
+      db,
+    );
+    expect(interaction.reply).toHaveBeenCalledWith(
+      expect.objectContaining({ content: "Select a valid announcement channel." }),
+    );
+  });
+
+  test("Confirm outside a channel is refused", async () => {
+    const interaction = asOfficer({
+      customId: "announcement:confirm:100000000000000010:100000000000000011:100000000000000012",
+      channel: null,
+    });
+    await handleConfirmAnnouncement(
+      interaction as unknown as ButtonInteraction,
+      OFFICER_ROLE,
+      db,
+      logger,
+      LOG_CHANNEL,
+    );
+    expect(interaction.reply).toHaveBeenCalledWith(
+      expect.objectContaining({ content: "This announcement action is invalid or has expired." }),
+    );
   });
 });
 
@@ -376,13 +460,63 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
     isChannelSelectMenu: () => false,
   });
 
+  const customIdOf = (options: unknown): string => {
+    const [row] = (options as { components: { toJSON(): unknown }[] }).components;
+    const json = row?.toJSON() as { components: { custom_id: string }[] };
+    return json.components[0]?.custom_id ?? "";
+  };
+
   test("a button created before a restart still works after it", async () => {
-    const { logChannel, confirmInteraction, row } = await setup();
-    await startAnnouncements();
+    const { draftId, logChannel, confirmInteraction, row } = await setup();
+
+    // Instance A posts the real Approve button under a draft in the screening channel.
+    const beforeRestart = await startAnnouncements();
+    const prompted = Promise.withResolvers<unknown>();
+    beforeRestart.emit("messageCreate", {
+      id: draftId,
+      author: { id: AUTHOR, bot: false },
+      channelId: "100000000000000005",
+      content: "Meeting today ".repeat(20),
+      mentions: { everyone: false, has: () => false },
+      reply: async (options: unknown) => {
+        prompted.resolve(options);
+        return { id: "100000000000000012" };
+      },
+    });
+    const approveId = customIdOf(await prompted.promise);
+    expect(approveId).toBe(`announcement:approve:${draftId}`);
+
+    // Instance B, on the same database, handles the whole flow from that button.
     const afterRestart = await startAnnouncements();
+    const approved = Promise.withResolvers<unknown>();
+    afterRestart.emit(
+      "interactionCreate",
+      asButton({
+        customId: approveId,
+        guildId: "100000000000000003",
+        member: { roles: [OFFICER_ROLE] },
+        message: { id: "100000000000000012", embeds: [] },
+        reply: async (options: unknown) => approved.resolve(options),
+      }),
+    );
+    const selectId = customIdOf(await approved.promise);
+
+    const selected = Promise.withResolvers<unknown>();
+    afterRestart.emit("interactionCreate", {
+      customId: selectId,
+      guildId: "100000000000000003",
+      member: { roles: [OFFICER_ROLE] },
+      values: ["100000000000000011"],
+      update: async (options: unknown) => selected.resolve(options),
+      isMessageContextMenuCommand: () => false,
+      isButton: () => false,
+      isAnySelectMenu: () => true,
+      isChannelSelectMenu: () => true,
+    });
+    const confirmId = customIdOf(await selected.promise);
 
     const { interaction, replied } = confirmInteraction();
-    afterRestart.emit("interactionCreate", asButton(interaction));
+    afterRestart.emit("interactionCreate", asButton({ ...interaction, customId: confirmId }));
 
     expect(await replied).toBe("Announcement successfully published to <#100000000000000011>!");
     expect((await row())?.status).toBe("published");
@@ -435,6 +569,24 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
     expect(sentReplies.at(-1)?.allowedMentions).toEqual({ parse: [] });
     expect(await row()).toEqual(before);
     expect(channel.send).toHaveBeenCalledTimes(1);
+  });
+
+  test("a draft edited during review is not posted", async () => {
+    const { draft, channel, confirm, row } = await setup();
+    draft.editedTimestamp = Date.now() + 60_000;
+
+    expect(await confirm()).toBe("The draft changed during review. Click Approve again.");
+    expect(channel.send).not.toHaveBeenCalled();
+    expect((await row())?.status).toBe("pending");
+  });
+
+  test("a target channel the bot cannot post in is refused", async () => {
+    const { channel, confirm, row } = await setup();
+    channel.isSendable = () => false;
+
+    expect(await confirm()).toBe("Select a valid announcement channel.");
+    expect(channel.send).not.toHaveBeenCalled();
+    expect((await row())?.status).toBe("pending");
   });
 
   test("sends the cleaned text and pings only the tagged role", async () => {

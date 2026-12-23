@@ -1,4 +1,4 @@
-import { type ButtonInteraction, Events } from "discord.js";
+import { Events } from "discord.js";
 import { eq } from "drizzle-orm";
 
 import type { BotModule } from "../core/module.ts";
@@ -11,6 +11,7 @@ import {
   CONFIRM_BUTTON_PREFIX,
   handleAnnouncementChannelSelect,
   handleApprovalButton,
+  handleCancelAnnouncement,
   handleConfirmAnnouncement,
   handleDraftEdited,
   handleSubmitDraftCommand,
@@ -92,17 +93,23 @@ export const announcementsModule: BotModule = {
 
     logger.info("Announcements module registered");
 
-    const confirm = (interaction: ButtonInteraction) =>
-      handleConfirmAnnouncement(interaction, officersRoleId, db, logger, config.channels.actionLog);
     return {
       buttons: {
         [APPROVAL_BUTTON_PREFIX]: (interaction) =>
           handleApprovalButton(interaction, officersRoleId, db),
-        [CONFIRM_BUTTON_PREFIX]: confirm,
-        [CANCEL_BUTTON_PREFIX]: confirm,
+        [CONFIRM_BUTTON_PREFIX]: (interaction) =>
+          handleConfirmAnnouncement(
+            interaction,
+            officersRoleId,
+            db,
+            logger,
+            config.channels.actionLog,
+          ),
+        [CANCEL_BUTTON_PREFIX]: handleCancelAnnouncement,
       },
       menus: {
         [CHANNEL_SELECT_PREFIX]: async (interaction) => {
+          // MenuHandler covers every select-menu type; this one is a channel menu.
           if (interaction.isChannelSelectMenu()) {
             await handleAnnouncementChannelSelect(interaction, officersRoleId, db);
           }

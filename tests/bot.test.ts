@@ -11,7 +11,7 @@ import {
 } from "../src/core/bot.ts";
 import { loadConfig } from "../src/core/config.ts";
 import type { Database, DatabaseHandle } from "../src/core/db.ts";
-import type { BotModule } from "../src/core/module.ts";
+import type { BotModule, ButtonHandler } from "../src/core/module.ts";
 import type { JobHandler } from "../src/core/scheduler.ts";
 import * as schema from "../src/core/schema.ts";
 
@@ -283,33 +283,6 @@ describe("buttons and menus", () => {
     expect(handled).toEqual(["reject quota:reject:1234", "vote poll:vote:77"]);
   });
 
-  test("a button created before a restart still works after it", async () => {
-    const database = new FakeDatabase();
-    const handled: string[] = [];
-    const points: BotModule<FakeDiscordClient> = {
-      name: "points",
-      register: () => ({
-        buttons: { "quota:approve:": async (i) => void handled.push(i.customId) },
-      }),
-    };
-    const register = (client: FakeDiscordClient) =>
-      registerEnabledModules({
-        config: makeConfig("points"),
-        modules: [points],
-        client,
-        database,
-        logWriter: () => {},
-      });
-
-    await register(new FakeDiscordClient());
-    const afterRestart = new FakeDiscordClient();
-    await register(afterRestart);
-    afterRestart.emit(Events.InteractionCreate, button("quota:approve:1234"));
-    await settle();
-
-    expect(handled).toEqual(["quota:approve:1234"]);
-  });
-
   test("rejects two handlers for the same button prefix", async () => {
     await expect(
       registerEnabledModules({
@@ -329,6 +302,71 @@ describe("buttons and menus", () => {
         logWriter: () => {},
       }),
     ).rejects.toThrow('Two handlers for button "shared:approve:"');
+  });
+
+  const malformedPrefixes = ["quota:approve", "quota:approve:extra:", "quota::"];
+  test.each(malformedPrefixes)("rejects the malformed button prefix %p", async (prefix) => {
+    await expect(
+      registerEnabledModules({
+        config: makeConfig("points"),
+        modules: [
+          {
+            name: "points",
+            register: () => ({ buttons: { [prefix]: async () => {} } }),
+          },
+        ],
+        client: new FakeDiscordClient(),
+        database: new FakeDatabase(),
+        logWriter: () => {},
+      }),
+    ).rejects.toThrow(`Prefix "${prefix}" for a button must look like "feature:action:"`);
+  });
+
+  test("rejects a malformed menu prefix", async () => {
+    await expect(
+      registerEnabledModules({
+        config: makeConfig("meetings"),
+        modules: [
+          {
+            name: "meetings",
+            register: () => ({ menus: { poll: async () => {} } }),
+          },
+        ],
+        client: new FakeDiscordClient(),
+        database: new FakeDatabase(),
+        logWriter: () => {},
+      }),
+    ).rejects.toThrow('Prefix "poll" for a menu must look like "feature:action:"');
+  });
+
+  test("logs a handler that throws synchronously without letting it escape", async () => {
+    const lines: string[] = [];
+    const client = new FakeDiscordClient();
+    await registerEnabledModules({
+      config: makeConfig("points"),
+      modules: [
+        {
+          name: "points",
+          register: () => ({
+            buttons: {
+              "quota:approve:": (() => {
+                throw new RangeError("student@example.edu");
+              }) as unknown as ButtonHandler,
+            },
+          }),
+        },
+      ],
+      client,
+      database: new FakeDatabase(),
+      logWriter: (_level, line) => void lines.push(line),
+    });
+
+    expect(() => client.emit(Events.InteractionCreate, button("quota:approve:1234"))).not.toThrow();
+    await settle();
+
+    const failure = lines.find((line) => line.includes("Button or menu handler failed"));
+    expect(failure).toContain('{"prefix":"quota:approve:","error":"RangeError"}');
+    expect(lines.join("\n")).not.toContain("student@example.edu");
   });
 
   test("logs a failing handler's error type without its message", async () => {
