@@ -271,18 +271,18 @@ describe.skipIf(!hasTestDatabase)("/register steps (real Postgres)", () => {
     expect(await actions()).toEqual([{ action: "registry.too_many_codes", targetId: MEMBER }]);
   });
 
-  test("a fourth code email in a day is refused and logged", async () => {
-    for (let send = 0; send < 3; send++) {
+  test("a sixth code email in a day is refused and logged", async () => {
+    for (let send = 0; send < 5; send++) {
       await start(send === 1 ? UNPAID_EMAIL : PAID_EMAIL);
     }
 
     expect(await start(PAID_EMAIL)).toEqual({ kind: "code_limit", firstRefusal: "account" });
-    expect(sent).toHaveLength(3);
+    expect(sent).toHaveLength(5);
     expect(await actions()).toEqual([{ action: "registry.code_limit", targetId: MEMBER }]);
   });
 
   test("later refusals the same day are not logged again", async () => {
-    for (let send = 0; send < 4; send++) {
+    for (let send = 0; send < 6; send++) {
       await start(PAID_EMAIL);
     }
 
@@ -290,10 +290,28 @@ describe.skipIf(!hasTestDatabase)("/register steps (real Postgres)", () => {
     expect(await actions()).toEqual([{ action: "registry.code_limit", targetId: MEMBER }]);
   });
 
-  test("one address gets at most 3 emails a day across accounts, paid or not", async () => {
+  test("one address gets at most 5 emails a day across accounts, paid or not", async () => {
     for (const [email, accounts] of [
-      [PAID_EMAIL, ["200000000000000011", "200000000000000012", "200000000000000013"]],
-      [UNPAID_EMAIL, ["200000000000000014", "200000000000000015", "200000000000000016"]],
+      [
+        PAID_EMAIL,
+        [
+          "200000000000000011",
+          "200000000000000012",
+          "200000000000000013",
+          "200000000000000014",
+          "200000000000000015",
+        ],
+      ],
+      [
+        UNPAID_EMAIL,
+        [
+          "200000000000000016",
+          "200000000000000017",
+          "200000000000000018",
+          "200000000000000019",
+          "200000000000000020",
+        ],
+      ],
     ] as const) {
       for (const account of accounts) {
         await start(email, account);
@@ -308,7 +326,7 @@ describe.skipIf(!hasTestDatabase)("/register steps (real Postgres)", () => {
       kind: "code_limit",
       firstRefusal: "address",
     });
-    expect(sent).toHaveLength(6);
+    expect(sent).toHaveLength(10);
   });
 
   test("a member whose link lapsed can verify again, which replaces the old link", async () => {
