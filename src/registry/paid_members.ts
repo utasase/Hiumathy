@@ -11,6 +11,7 @@ import { chicagoDate, nextChicagoTime, schedule } from "../core/scheduler.ts";
 import { type MembershipKind, paidMembers } from "../core/schema.ts";
 
 import { readSheetRows, SheetReadError } from "./google_sheets.ts";
+import { importHashKey, keyedHash } from "./keyed_hash.ts";
 
 export const PAID_MEMBERS_SYNC_JOB = "paid-members-sync";
 // After the 4:00 data cleanup.
@@ -190,24 +191,13 @@ export function parsePaidMemberSheet(
   return { entries, undatedSemesterRows, rowsWithoutId, outsideSchoolYearRows };
 }
 
-async function importHashKey(hashKey: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(hashKey),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-}
-
-async function hashWith(key: CryptoKey, identifier: MemberIdentifier): Promise<string> {
+function hashWith(key: CryptoKey, identifier: MemberIdentifier): Promise<string> {
   // Prefixed so an email and a MavID never hash alike.
   const value =
     "email" in identifier
       ? `email:${identifier.email.trim().toLowerCase()}`
       : `mavid:${identifier.mavId.trim()}`;
-  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(value));
-  return Buffer.from(signature).toString("hex");
+  return keyedHash(key, value);
 }
 
 async function hashMemberId(hashKey: string, identifier: MemberIdentifier): Promise<string> {

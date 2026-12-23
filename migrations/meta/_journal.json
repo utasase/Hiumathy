@@ -50,6 +50,13 @@
       "when": 1798000769614,
       "tag": "0006_paid_members",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1798045392734,
+      "tag": "0007_registry_links",
+      "breakpoints": true
     }
   ]
 }
