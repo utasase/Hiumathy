@@ -72,7 +72,7 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
 
   async function addDraft(
     name: string,
-    status: "pending" | "published",
+    status: "pending" | "published" | "scheduled",
     createdAt: Date = new Date(ONE_YEAR_AGO.getTime() - 30 * DAY),
   ): Promise<number> {
     const [draft] = await database.db
@@ -214,6 +214,15 @@ describe.skipIf(!hasTestDatabase)("data cleanup (real Postgres)", () => {
       "draft-never-published-a-day-short",
       "draft-published-2-months-ago",
     ]);
+  });
+
+  test("keeps scheduled drafts, however old, until their post goes out", async () => {
+    const scheduled = await addDraft("scheduled-long-ago", "scheduled", TWO_MONTHS_AGO);
+    await approve(scheduled, ONE_YEAR_AGO);
+
+    await deleteExpiredData(database.db, NOW, BOT_ID);
+
+    expect(await remainingDrafts()).toEqual(["draft-scheduled-long-ago"]);
   });
 
   test("one month before March 31 is the end of February", async () => {

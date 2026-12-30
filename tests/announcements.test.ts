@@ -9,6 +9,7 @@ import { registerEnabledModules } from "../src/core/bot.ts";
 import { loadConfig } from "../src/core/config.ts";
 import { type DatabaseHandle, openDatabase, runMigrations } from "../src/core/db.ts";
 import { createLogger, type LogWriter } from "../src/core/logger.ts";
+import { schedule } from "../src/core/scheduler.ts";
 import * as schema from "../src/core/schema.ts";
 
 import {
@@ -544,5 +545,39 @@ describe.skipIf(!adminUrl)("approvals (real Postgres)", () => {
     expect(announcement.edit).toHaveBeenCalledWith(
       expect.objectContaining({ content: "Meeting moved" }),
     );
+  });
+
+  test("editing a scheduled draft takes its post off the schedule", async () => {
+    const { draftId, row } = await setup();
+    const [draftRow] = await handle.db
+      .update(schema.draftedAnnouncements)
+      .set({ status: "scheduled", botMessageId: "100000000000000012" })
+      .where(eq(schema.draftedAnnouncements.draftMessageId, draftId))
+      .returning();
+    await schedule(handle.db, {
+      kind: "announcement.post",
+      key: `announcement:${draftRow?.id}`,
+      runAt: new Date(Date.now() + 60 * 60_000),
+    });
+    const client = await startAnnouncements();
+
+    const edited = Promise.withResolvers<unknown>();
+    const prompt = {
+      createdTimestamp: Date.now() - 60_000,
+      editedTimestamp: null,
+      edit: async (options: unknown) => edited.resolve(options),
+    };
+    client.emit("messageUpdate", null, {
+      id: draftId,
+      partial: false,
+      channelId: "100000000000000005",
+      editedTimestamp: Date.now(),
+      author: { id: AUTHOR, bot: false },
+      channel: { messages: { fetch: async () => prompt } },
+    });
+
+    expect(customIdOf(await edited.promise)).toBe(`announcement:approve:${draftId}`);
+    expect((await row())?.status).toBe("pending");
+    expect(await handle.db.select().from(schema.scheduledJobs)).toEqual([]);
   });
 });
