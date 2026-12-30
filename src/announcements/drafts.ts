@@ -80,7 +80,7 @@ export function replyEphemeral(
   interaction: OfficerInteraction | MessageContextMenuCommandInteraction,
   options: {
     content: string;
-    components?: ActionRowBuilder<ButtonBuilder | ChannelSelectMenuBuilder>[];
+    components?: (ActionRowBuilder<ButtonBuilder> | ActionRowBuilder<ChannelSelectMenuBuilder>)[];
   },
 ): Promise<unknown> {
   return interaction.reply({ ...options, flags: MessageFlags.Ephemeral });
