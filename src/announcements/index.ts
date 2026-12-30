@@ -22,8 +22,10 @@ import { submitDraftCommand } from "./command.ts";
 import {
   handleScheduleButton,
   handleScheduleSubmit,
+  postScheduledAnnouncement,
   SCHEDULE_BUTTON_PREFIX,
   SCHEDULE_MODAL_PREFIX,
+  SCHEDULED_POST_JOB,
 } from "./scheduled.ts";
 
 const MIN_DRAFT_LENGTH: number = 200;
@@ -103,6 +105,10 @@ export const announcementsModule: BotModule = {
     logger.info("Announcements module registered");
 
     return {
+      jobs: {
+        [SCHEDULED_POST_JOB]: (job, signal) =>
+          postScheduledAnnouncement(job.details, signal, { ...scheduling, client }),
+      },
       buttons: {
         [APPROVAL_BUTTON_PREFIX]: (interaction) =>
           handleApprovalButton(interaction, officersRoleId, db),

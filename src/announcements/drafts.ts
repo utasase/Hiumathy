@@ -1,5 +1,5 @@
-// The approval flow's shared steps: reading drafts, checking an approval, and publishing a
-// claimed draft.
+// What the approval flow and scheduled posts share: reading drafts, checking an approval, and
+// publishing a claimed draft.
 
 import {
   type ActionRowBuilder,
@@ -107,7 +107,10 @@ export async function authorizeOfficer<N extends keyof IdTuples>(
   return ids;
 }
 
-async function lastApproverId(db: Database, draftRowId: number): Promise<string | undefined> {
+export async function lastApproverId(
+  db: Database,
+  draftRowId: number,
+): Promise<string | undefined> {
   const [entry] = await db
     .select({ actorId: actionLog.actorId })
     .from(actionLog)
@@ -253,8 +256,13 @@ export class PostedButNotSavedError extends Error {
   }
 }
 
-type PublishRequest = {
-  readonly approverId: string;
+// Confirm logs its approval as it publishes; a scheduled post was logged when it was scheduled,
+// and names its approver only if that approval is still on record.
+type Approval =
+  | { readonly logApproval: true; readonly approverId: string }
+  | { readonly logApproval: false; readonly approverId: string | undefined };
+
+type PublishRequest = Approval & {
   readonly client: Client;
   readonly db: Database;
   readonly logger: Logger;
@@ -264,7 +272,8 @@ type PublishRequest = {
   readonly draftMessage: Message;
   // Where to post when the draft has no earlier announcement to update.
   readonly channelId: string;
-  readonly prompt: { readonly messages: MessageManager; readonly id: string };
+  readonly prompt: { readonly messages: MessageManager; readonly id: string } | undefined;
+  readonly signal?: AbortSignal;
 };
 
 type PublishOutcome =
@@ -297,6 +306,7 @@ export async function publishDraft(request: PublishRequest): Promise<PublishOutc
     return { posted: false, reason: "The draft message has no content to post." };
   }
 
+  request.signal?.throwIfAborted();
   let announcement: Message;
   if (draft.announcementMessageId) {
     const previous = await targetChannel.messages.fetch(draft.announcementMessageId);
@@ -325,14 +335,16 @@ export async function publishDraft(request: PublishRequest): Promise<PublishOutc
           status: "published",
           announcementMessageId: announcement.id,
           targetChannelId,
-          botMessageId: prompt.id,
+          botMessageId: prompt?.id ?? draft.botMessageId,
         })
         .where(byDraft(draft.draftMessageId));
-      await recordAction(tx, {
-        actorId: request.approverId,
-        action: ANNOUNCEMENT_APPROVE_ACTION,
-        targetId: String(draft.id),
-      });
+      if (request.logApproval) {
+        await recordAction(tx, {
+          actorId: request.approverId,
+          action: ANNOUNCEMENT_APPROVE_ACTION,
+          targetId: String(draft.id),
+        });
+      }
     });
   } catch (error) {
     throw new PostedButNotSavedError(error);
@@ -349,14 +361,16 @@ export async function publishDraft(request: PublishRequest): Promise<PublishOutc
         }),
       ],
     }),
-    showStatus(prompt.messages, prompt.id, {
-      state: "published",
-      draftId: draft.draftMessageId,
-      authorId: draft.authorId,
-      approverId: request.approverId,
-      targetChannelId,
-      announcementUrl: announcement.url,
-    }),
+    prompt
+      ? showStatus(prompt.messages, prompt.id, {
+          state: "published",
+          draftId: draft.draftMessageId,
+          authorId: draft.authorId,
+          approverId: request.approverId,
+          targetChannelId,
+          announcementUrl: announcement.url,
+        })
+      : Promise.resolve(),
   ]);
 
   return { posted: true, targetChannelId };
@@ -395,6 +409,17 @@ export async function showPendingPrompt(prompt: Message, draft: DraftRow): Promi
     components: [buildApprovalRow(draft.draftMessageId)],
     allowedMentions: { parse: [] },
   });
+}
+
+// Fetches a draft's prompt and shows it as pending again.
+export async function restorePendingPrompt(client: Client, draft: DraftRow): Promise<void> {
+  if (!draft.botMessageId) return;
+  const channel = await client.channels.fetch(draft.sourceChannelId);
+  if (!channel?.isSendable()) {
+    throw new Error("The draft's channel is unavailable");
+  }
+  const prompt = await channel.messages.fetch({ message: draft.botMessageId, force: true });
+  await showPendingPrompt(prompt, draft);
 }
 
 // #endregion
